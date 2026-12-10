@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { fetchUsage } from '../api/client'
+import { formatDuration } from '../lib/format'
 import type { UsageResponse } from '../types'
 
 interface UsageModalProps {
@@ -79,7 +80,7 @@ export function UsageModal({ open, onClose, onOpenFile }: UsageModalProps) {
                   data.entries.map((entry, idx) => {
                     const u = entry.usage
                     const approx = u?.estimated ? '~' : ''
-                    const sec = entry.elapsedMs ? `${(entry.elapsedMs / 1000).toFixed(1)}s` : ''
+                    const sec = formatDuration(entry.elapsedMs)
                     const timeStr = entry.ts
                       ? new Date(entry.ts).toLocaleString('zh-CN', { hour12: false })
                       : ''

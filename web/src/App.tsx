@@ -214,6 +214,9 @@ export function App() {
                 }
               })
             } else if (evt.type === 'overview') {
+              if (typeof evt.totalBatches === 'number') {
+                totalBatches = evt.totalBatches
+              }
               setRunningJobs((prev) => {
                 const cur = prev[key]
                 if (!cur) return prev
@@ -223,10 +226,15 @@ export function App() {
                     ...cur,
                     statusText:
                       totalBatches > 0
-                        ? `摘要就绪 · 正在流式解读 0/${totalBatches} 批...`
+                        ? `章节已按语义归并 · 正在解读 0/${totalBatches} 批...`
                         : `摘要就绪 · 正在收尾...`,
                     annotation: cur.annotation
-                      ? { ...cur.annotation, summary: evt.summary, flow: evt.flow }
+                      ? {
+                          ...cur.annotation,
+                          summary: evt.summary,
+                          flow: evt.flow,
+                          segments: evt.segments ?? cur.annotation.segments,
+                        }
                       : cur.annotation,
                   },
                 }

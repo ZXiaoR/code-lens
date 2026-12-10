@@ -3,14 +3,62 @@ export interface ImportedSymbolRef {
   exportedName: string
 }
 
+export interface OutlineSymbol {
+  name: string
+  line: number
+  kind: 'fn' | 'class' | 'type'
+}
+
 export interface FileSymbolIndex {
   localDefs: Map<string, number>
+  outline: OutlineSymbol[]
   importedDefs: Map<string, ImportedSymbolRef>
   goPackages: Map<string, string>
   goImportLines: Set<number>
   linkRegex: RegExp | null
   goQualRegex: RegExp | null
 }
+
+const CONTROL_WORDS = new Set([
+  'if', 'for', 'while', 'switch', 'catch', 'else', 'try', 'do', 'return',
+  'throw', 'new', 'delete', 'typeof', 'void', 'yield', 'await', 'import', 'export',
+])
+
+const OUTLINE_PATTERNS: Array<{ re: RegExp; kind: OutlineSymbol['kind'] }> = [
+  { re: /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/, kind: 'fn' },
+  { re: /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b/, kind: 'class' },
+  { re: /^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)\b/, kind: 'type' },
+  {
+    re: /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/,
+    kind: 'fn',
+  },
+  // TS/JS class methods with explicit modifiers
+  {
+    re: /^\s*(?:(?:public|private|protected|static|override|abstract)\s+)+(?:async\s+)?(?:(?:get|set)\s+)?([A-Za-z_$][\w$]*)\s*(?:<|\()/,
+    kind: 'fn',
+  },
+  // TS/JS async or getter/setter methods inside classes/objects
+  {
+    re: /^\s*(?:async|get|set)\s+([A-Za-z_$][\w$]*)\s*(?:<|\()/,
+    kind: 'fn',
+  },
+  // TS/JS bare class/object methods (`  methodName(a: Foo): Bar {`)
+  {
+    re: /^(?:\t| {1,6})([A-Za-z_$][\w$]*)\s*(?:<[^>()]+>)?\([^=()]*\)\s*(?::\s*[^{=;]+)?\{\s*$/,
+    kind: 'fn',
+  },
+  // Go functions & receiver methods
+  { re: /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*[([]/, kind: 'fn' },
+  { re: /^\s*type\s+([A-Za-z_]\w*)\s+struct\b/, kind: 'class' },
+  { re: /^\s*type\s+([A-Za-z_]\w*)\s+interface\b/, kind: 'type' },
+  // Python functions, methods & classes
+  { re: /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/, kind: 'fn' },
+  { re: /^\s*class\s+([A-Za-z_]\w*)\b/, kind: 'class' },
+  // Rust fn, struct, enum, trait, type
+  { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\b/, kind: 'fn' },
+  { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+([A-Za-z_]\w*)\b/, kind: 'class' },
+  { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:trait|type)\s+([A-Za-z_]\w*)\b/, kind: 'type' },
+]
 
 const LOCAL_DECL_PATTERNS = [
   /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/,
@@ -76,17 +124,25 @@ function parseRustUseTree(prefix: string, body: string, out: Map<string, Importe
 export function extractFileSymbols(content: string): FileSymbolIndex {
   const lines = content.split('\n')
   const localDefs = new Map<string, number>()
+  const outline: OutlineSymbol[] = []
   const importedDefs = new Map<string, ImportedSymbolRef>()
   const goPackages = new Map<string, string>()
   const goImportLines = new Set<number>()
 
-  // 1. Scan local definitions
+  // 1. Scan local definitions & method outline
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     for (const re of LOCAL_DECL_PATTERNS) {
       const m = line.match(re)
       if (m && m[1] && m[1].length >= 2 && !localDefs.has(m[1])) {
         localDefs.set(m[1], i + 1)
+        break
+      }
+    }
+    for (const { re, kind } of OUTLINE_PATTERNS) {
+      const m = line.match(re)
+      if (m && m[1] && m[1].length >= 2 && !CONTROL_WORDS.has(m[1])) {
+        outline.push({ name: m[1], line: i + 1, kind })
         break
       }
     }
@@ -204,7 +260,7 @@ export function extractFileSymbols(content: string): FileSymbolIndex {
       ? new RegExp(`\\b(${goAliases.map(escapeRe).join('|')})\\.([A-Z]\\w*)\\b`, 'g')
       : null
 
-  return { localDefs, importedDefs, goPackages, goImportLines, linkRegex, goQualRegex }
+  return { localDefs, outline, importedDefs, goPackages, goImportLines, linkRegex, goQualRegex }
 }
 
 /**

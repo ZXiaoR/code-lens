@@ -72,7 +72,13 @@ export async function analyzeFile(
 export type AnalyzeStreamEvent =
   | { type: 'init'; segments: CodeSegment[]; totalBatches: number; skippedCount?: number }
   | { type: 'queued'; position: number }
-  | { type: 'overview'; summary: string; flow: string }
+  | {
+      type: 'overview'
+      summary: string
+      flow: string
+      segments?: CodeSegment[]
+      totalBatches?: number
+    }
   | { type: 'batch'; batchIndex: number; totalBatches: number; segments: CodeSegment[] }
   | { type: 'done'; cached: boolean; annotation: FileAnnotation }
   | { type: 'error'; error: string }

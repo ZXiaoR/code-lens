@@ -5,9 +5,12 @@ import path from 'node:path'
 import test from 'node:test'
 import { hashContent, readCache, writeCache } from '../server/cache.mjs'
 import {
+  applySemanticSections,
   chunkSourceIntoBlocks,
   createAsyncQueue,
+  extractAtomicUnits,
   formatOllamaHttpError,
+  isAnnotationAlignedToAtoms,
 } from '../server/providers.mjs'
 import {
   resolveImportTarget,
@@ -218,4 +221,154 @@ test('formatOllamaHttpError translates missing model 404 into actionable pull co
     'qwen3:14b',
   )
   assert.ok(msg.includes('ollama pull qwen3:14b'))
+})
+
+test('chunkSourceIntoBlocks keeps <=90-line functions intact and splits >90-line functions cleanly into parentGroup stages without stranding closing braces', () => {
+  // 1. 75-line function stays 1 block
+  const mediumFn = ['export function mediumTask() {']
+  for (let i = 0; i < 72; i++) {
+    mediumFn.push(i % 12 === 0 ? '' : `  const v${i} = ${i}`)
+  }
+  mediumFn.push('  return v0', '}')
+  const mediumBlocks = chunkSourceIntoBlocks(mediumFn)
+  assert.equal(mediumBlocks.length, 1)
+  assert.equal(mediumBlocks[0].parentGroup, null)
+
+  // 2. 155-line runLoop-style monster function (>140L) with outer while(true) splits after `}` at blank+comment boundary, never stranding `}`
+  const largeFn = [
+    '/**',
+    ' * Main loop',
+    ' */',
+    'export async function runLoop(ctx) {',
+    '  let turn = 0',
+    '  while (true) {',
+    '    if (turn > 0) {',
+  ]
+  for (let i = 0; i < 48; i++) {
+    largeFn.push(`      const stepA_${i} = turn + ${i}`)
+  }
+  largeFn.push(
+    '    }', // closing brace of `if` -- MUST NOT start next sub-block!
+    '',
+    '    // Phase 2: process tool changes',
+    '    for (const msg of ctx.messages) {',
+  )
+  for (let i = 0; i < 48; i++) {
+    largeFn.push(`      const stepB_${i} = msg ?? ${i}`)
+  }
+  largeFn.push(
+    '    }',
+    '',
+    '    // Phase 3: finalize iteration',
+    '    if (turn > 10) {',
+  )
+  for (let i = 0; i < 36; i++) {
+    largeFn.push(`      const stepC_${i} = ${i}`)
+  }
+  largeFn.push('      break', '    }', '    turn++', '  }', '  return turn', '}')
+
+  const largeBlocks = chunkSourceIntoBlocks(largeFn)
+  assert.ok(largeBlocks.length >= 2, 'should split >120 line function into phases')
+  for (let i = 0; i < largeBlocks.length; i++) {
+    const b = largeBlocks[i]
+    assert.ok(b.parentGroup, 'each sub-block should carry parentGroup metadata')
+    assert.equal(b.parentGroup.symbol, 'runLoop')
+    assert.equal(b.parentGroup.kind, 'function')
+    assert.equal(b.parentGroup.partIndex, i + 1)
+    assert.equal(b.parentGroup.partCount, largeBlocks.length)
+    const firstNonEmpty = b.code.split('\n').find((l) => l.trim().length > 0)?.trim() || ''
+    assert.ok(!firstNonEmpty.startsWith('}'), `sub-block ${i + 1} must never start with a stranded closing brace`)
+  }
+})
+
+test('chunkSourceIntoBlocks splits TypeScript classes strictly by atomic complete methods including overloads and never cuts a method in half', () => {
+  const cls = [
+    'export class Agent {',
+    '  private activeRun = false',
+    '  private _state = { messages: [] }',
+    '',
+    '  abort(): void {',
+    '    this.activeRun = false',
+    '  }',
+    '',
+    '  reset(): void {',
+    '    this._state.messages = []',
+    '    this.activeRun = false',
+    '  }',
+    '',
+    '  /** Start a new prompt */',
+    '  async prompt(message: string): Promise<void>;',
+    '  async prompt(input: string, images?: unknown[]): Promise<void>;',
+    '  async prompt(input: string, images?: unknown[]): Promise<void> {',
+    '    if (this.activeRun) {',
+    '      throw new Error("busy")',
+    '    }',
+    '    const msgs = this.normalize(input, images)',
+    '    await this.run(msgs)',
+    '  }',
+    '',
+    '  /** Continue from the current transcript. */',
+    '  async continue(): Promise<void> {',
+    '    if (this.activeRun) {',
+    '      throw new Error("Agent is already processing.")',
+    '    }',
+    '',
+    '    const lastMessage = this._state.messages[this._state.messages.length - 1]',
+    '    if (!lastMessage) {',
+    '      throw new Error("No messages to continue from")',
+    '    }',
+  ]
+  for (let i = 0; i < 25; i++) {
+    cls.push(`    const step_${i} = lastMessage ?? ${i}`)
+  }
+  cls.push(
+    '  }',
+    '',
+    '  private normalize(input: string, _images?: unknown[]) {',
+    '    return [input]',
+    '  }',
+    '}',
+  )
+
+  const blocks = chunkSourceIntoBlocks(cls)
+  assert.ok(blocks.length >= 3, 'class should split into method blocks')
+
+  const continueBlock = blocks.find((b) => b.code.includes('async continue()'))
+  assert.ok(continueBlock, 'should have a block containing async continue()')
+  assert.ok(
+    continueBlock.code.includes('/** Continue from the current transcript. */'),
+    'continue() block should start at its JSDoc comment',
+  )
+  assert.ok(
+    continueBlock.code.includes('const lastMessage ='),
+    'continue() block must keep const lastMessage inside the same method block instead of slicing mid-method',
+  )
+  assert.ok(
+    continueBlock.code.includes('const step_24 ='),
+    'continue() block must include the entire body of continue() through its end',
+  )
+
+  const promptBlock = blocks.find((b) => b.code.includes('async prompt(input: string, images?: unknown[]): Promise<void> {'))
+  assert.ok(promptBlock, 'should have a block containing prompt() implementation')
+  assert.ok(
+    promptBlock.code.includes('async prompt(message: string): Promise<void>;'),
+    'prompt() block must keep TS overload signatures attached to its implementation',
+  )
+
+  // Semantic grouping guardrails: refuses to merge across class boundary or merge two heavy core methods, and validates atom alignment
+  const atoms = extractAtomicUnits(cls)
+  const merged = applySemanticSections(cls, atoms, [{ from: 1, to: atoms.length }])
+  assert.ok(merged.length >= 2, 'guardrails must prevent merging heavy continue() with thin methods indefinitely')
+  assert.equal(isAnnotationAlignedToAtoms(merged, cls), true)
+  assert.equal(
+    isAnnotationAlignedToAtoms(
+      [
+        { startLine: 1, endLine: 30 },
+        { startLine: 31, endLine: cls.length },
+      ],
+      cls,
+    ),
+    false,
+    'mid-method cut must be rejected by isAnnotationAlignedToAtoms',
+  )
 })

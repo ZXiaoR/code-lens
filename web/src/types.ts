@@ -20,9 +20,20 @@ export interface KeyLineNote {
   note: string
 }
 
+export interface ParentGroupInfo {
+  id: string
+  symbol: string
+  kind: 'function' | 'class'
+  startLine: number
+  endLine: number
+  partIndex: number
+  partCount: number
+}
+
 export interface CodeSegment {
   startLine: number
   endLine: number
+  parentGroup?: ParentGroupInfo
   importance?: 'core' | 'normal' | 'trivial'
   title: string
   category: string

@@ -30,6 +30,7 @@ import {
   analyzeFileWithOllama,
   askAboutBlockWithOllama,
   inspectOllamaStatus,
+  isAnnotationAlignedToAtoms,
 } from './providers.mjs'
 import {
   resolveImportTarget,
@@ -112,6 +113,15 @@ function serveStatic(res, webDistDir, pathname) {
   const ext = path.extname(filePath).toLowerCase()
   res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' })
   fs.createReadStream(filePath).pipe(res)
+}
+
+function readAlignedCache(fileHash, cacheProvider, content) {
+  const cached = readCache(fileHash, cacheProvider)
+  if (!cached || !Array.isArray(cached.segments)) return null
+  if (!isAnnotationAlignedToAtoms(cached.segments, content.split('\n'))) {
+    return null
+  }
+  return cached
 }
 
 export function createRequestHandler({ initialRootDir, defaultModel, webDistDir }) {
@@ -280,7 +290,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const content = fs.readFileSync(fullPath, 'utf-8')
         const fileHash = hashContent(content)
         const cacheProvider = provider + getAnalysisPromptTag(readPromptConfig())
-        const cached = readCache(fileHash, cacheProvider)
+        const cached = readAlignedCache(fileHash, cacheProvider, content)
         if (cached) recordCachedPath(rootDir, relPath, cacheProvider, fileHash)
         return sendJson(res, 200, {
           path: relPath,
@@ -311,7 +321,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const cacheProvider = provider + getAnalysisPromptTag(promptCfg)
 
         if (!force) {
-          const cached = readCache(fileHash, cacheProvider)
+          const cached = readAlignedCache(fileHash, cacheProvider, content)
           if (cached) return sendJson(res, 200, { cached: true, annotation: cached })
         }
 
@@ -374,7 +384,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const cacheProvider = provider + getAnalysisPromptTag(promptCfg)
 
         if (!force) {
-          const cached = readCache(fileHash, cacheProvider)
+          const cached = readAlignedCache(fileHash, cacheProvider, content)
           if (cached) {
             sendEvent({ type: 'done', cached: true, annotation: cached })
             return res.end()

@@ -1,16 +1,27 @@
 import {
   PALETTE,
+  applySemanticSections,
+  buildAtomicCatalogForPass1,
   buildLocalTrivialSegment,
   buildPendingSegment,
   buildSkeletonContext,
   chunkSourceIntoBlocks,
   createDelimiterScanner,
+  extractAtomicUnits,
   formatNumberedBlock,
+  isAnnotationAlignedToAtoms,
 } from './chunker.mjs'
 import { DEFAULT_PROMPTS } from './prompts.mjs'
 import { createAsyncQueue } from './queue.mjs'
 
-export { chunkSourceIntoBlocks, createAsyncQueue, createDelimiterScanner }
+export {
+  applySemanticSections,
+  chunkSourceIntoBlocks,
+  createAsyncQueue,
+  createDelimiterScanner,
+  extractAtomicUnits,
+  isAnnotationAlignedToAtoms,
+}
 
 const BATCH_SIZE = 3
 const enqueueOllamaFileJob = createAsyncQueue()
@@ -57,7 +68,22 @@ export function formatOllamaHttpError(status, errText, model) {
   return `Ollama 服务返回异常 (${status})：${msg.slice(0, 220)}`
 }
 
-function buildPass1Prompt(relPath, overviewInstruction) {
+function buildPass1Prompt(relPath, overviewInstruction, atomCount, firstCodeUnitId) {
+  const needGrouping = atomCount > 3 && firstCodeUnitId <= atomCount
+  const groupingRules = needGrouping
+    ? [
+        `  "sections": [`,
+        `    { "from": ${firstCodeUnitId}, "to": ${firstCodeUnitId} }`,
+        `  ]`,
+        `}`,
+        ``,
+        `sections 章节合并规则（将编号 U${firstCodeUnitId}..U${atomCount} 按递增顺序连续划分为阅读章节）：`,
+        `1. 把相邻且同职责的「薄封装/简单声明」（如连续的 getter/setter、队列薄封装、成套小辅助函数、相邻常量与类型）合并为一章（from < to），避免每三五行代码就碎成一张卡；`,
+        `2. 标有 [核心逻辑] 或具有独立复杂控制流的函数/类方法必须保持单独一章（from == to）；`,
+        `3. 严禁跨 class 边界合并，编号必须从 ${firstCodeUnitId} 连续覆盖到 ${atomCount}。`,
+      ]
+    : [`}`]
+
   return [
     overviewInstruction || DEFAULT_PROMPTS.overview,
     ``,
@@ -65,8 +91,8 @@ function buildPass1Prompt(relPath, overviewInstruction) {
     `请严格只输出 1 个合法 JSON 对象（不要 markdown 围栏）：`,
     `{`,
     `  "summary": "1-2 句话讲清文件定位与解决的问题",`,
-    `  "flow": "用箭头串起本文件的主干数据/控制流"`,
-    `}`,
+    `  "flow": "用箭头串起本文件的主干数据/控制流"${needGrouping ? ',' : ''}`,
+    ...groupingRules,
   ].join('\n')
 }
 
@@ -202,7 +228,8 @@ export async function analyzeFileWithOllama({
 }) {
   const startedAt = Date.now()
   const lines = content.split('\n')
-  const blocks = chunkSourceIntoBlocks(lines)
+  const atoms = extractAtomicUnits(lines)
+  let blocks = applySemanticSections(lines, atoms, null)
   const baseUrl = getOllamaBaseUrl()
 
   let totalInput = 0
@@ -222,18 +249,24 @@ export async function analyzeFileWithOllama({
     }
   }
 
-  const localSegments = new Map()
-  const llmBlocks = []
-  for (const b of blocks) {
-    const local = buildLocalTrivialSegment(b)
-    if (local) localSegments.set(b.id, local)
-    else llmBlocks.push(b)
+  let localSegments = new Map()
+  let batches = []
+  const rebuildBatches = (nextBlocks) => {
+    blocks = nextBlocks
+    localSegments = new Map()
+    const llmBlocks = []
+    for (const b of blocks) {
+      const local = buildLocalTrivialSegment(b)
+      if (local) localSegments.set(b.id, local)
+      else llmBlocks.push(b)
+    }
+    batches = []
+    for (let i = 0; i < llmBlocks.length; i += BATCH_SIZE) {
+      batches.push(llmBlocks.slice(i, i + BATCH_SIZE))
+    }
   }
 
-  const batches = []
-  for (let i = 0; i < llmBlocks.length; i += BATCH_SIZE) {
-    batches.push(llmBlocks.slice(i, i + BATCH_SIZE))
-  }
+  rebuildBatches(blocks)
 
   const byId = new Map()
   const buildCurrentSegments = (markPending) =>
@@ -248,6 +281,7 @@ export async function analyzeFileWithOllama({
           : {
               startLine: b.startLine,
               endLine: b.endLine,
+              parentGroup: b.parentGroup || undefined,
               importance: b.kind === 'major' ? 'normal' : 'trivial',
               title: b.symbol || `区块 ${b.id}`,
               category: 'core',
@@ -275,6 +309,7 @@ export async function analyzeFileWithOllama({
       return {
         startLine: b.startLine,
         endLine: b.endLine,
+        parentGroup: b.parentGroup || undefined,
         importance,
         title: String(info.title || b.symbol || `区块 ${b.id}`),
         category: cat,
@@ -295,15 +330,21 @@ export async function analyzeFileWithOllama({
 
   return enqueueOllamaFileJob(
     async () => {
-      const skeleton = buildSkeletonContext(blocks)
-      const pass1Prompt = buildPass1Prompt(relPath, prompts?.overview)
-      const pass1User = `${skeleton}\n\n请用简体中文输出本文件的 summary 与 flow JSON。`
+      const firstCodeUnitId = atoms[0]?.kind === 'import' ? 2 : 1
+      const atomicCatalog = buildAtomicCatalogForPass1(lines, atoms)
+      const pass1Prompt = buildPass1Prompt(
+        relPath,
+        prompts?.overview,
+        atoms.length,
+        firstCodeUnitId,
+      )
+      const pass1User = `${atomicCatalog}\n\n请用简体中文输出本文件的 summary、flow${atoms.length > 3 ? ' 与 sections 章节合并方案' : ''} JSON。`
       const pass1 = await callOllama({
         baseUrl,
         model,
         prompt: pass1Prompt,
         userContent: pass1User,
-        numPredict: 384,
+        numPredict: 768,
         signal,
       })
       addUsage(
@@ -314,6 +355,11 @@ export async function analyzeFileWithOllama({
         pass1User.length,
         pass1.rawLen,
       )
+
+      if (Array.isArray(pass1.parsed?.sections) && pass1.parsed.sections.length > 0) {
+        rebuildBatches(applySemanticSections(lines, atoms, pass1.parsed.sections))
+      }
+
       const fileOverview = {
         summary: String(pass1.parsed?.summary || ''),
         flow: String(pass1.parsed?.flow || ''),
@@ -322,7 +368,11 @@ export async function analyzeFileWithOllama({
         type: 'overview',
         summary: fileOverview.summary,
         flow: fileOverview.flow,
+        segments: buildCurrentSegments(batches.length > 0),
+        totalBatches: batches.length,
       })
+
+      const skeleton = buildSkeletonContext(blocks)
 
       const pass2System = buildPass2SystemPrompt(relPath, fileOverview, prompts?.block)
       const useFullContext = lines.length <= 600

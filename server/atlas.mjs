@@ -100,7 +100,7 @@ export function scanRepoStatic(rootDir) {
   const allFiles = flattenFiles(tree)
   const codeFiles = allFiles.filter((f) => CODE_EXTS.has(path.extname(f).toLowerCase()))
   // Track the entire visible tree, including files beyond the import-scan limit.
-  const fingerprint = crypto.createHash('sha256').update(`atlas-v2\n${rootDir}\n`)
+  const fingerprint = crypto.createHash('sha256').update(`atlas-v3\n${rootDir}\n`)
   for (const relPath of allFiles) {
     try {
       const stat = fs.statSync(path.join(rootDir, relPath), { bigint: true })
@@ -289,30 +289,40 @@ function extractJson(raw) {
   return JSON.parse(candidate.slice(s, e + 1))
 }
 
-function sanitizeDiagram(rawDiagram, fallbackModules, moduleEdges) {
+function cleanNodeLabel(raw) {
+  let s = String(raw || '').trim()
+  // Strip parenthetical directory suffixes like "Agent 模块（packages/agent）" since sublabel holds the path
+  s = s.replace(/\s*[（(][^）)]*\/[^）)]*[）)]?\s*$/, '').trim()
+  // Strip any dangling unclosed parenthesis after truncation
+  if (s.length > 22) s = s.slice(0, 22).trim()
+  s = s.replace(/[（(][^）)]*$/, '').trim()
+  return s || String(raw || '').trim().slice(0, 18)
+}
+
+function sanitizeDiagram(rawDiagram, fallbackModules) {
   const layers = []
   const nodeIds = new Set()
 
   if (Array.isArray(rawDiagram?.layers)) {
-    for (const rawLayer of rawDiagram.layers.slice(0, 4)) {
-      const layerName = String(rawLayer?.name || '').trim()
+    for (const rawLayer of rawDiagram.layers.slice(0, 5)) {
+      const layerName = cleanNodeLabel(rawLayer?.name)
       if (!layerName || !Array.isArray(rawLayer?.nodes)) continue
       const nodes = []
-      for (const rawNode of rawLayer.nodes.slice(0, 4)) {
-        if (nodeIds.size >= 9) break
+      for (const rawNode of rawLayer.nodes.slice(0, 5)) {
+        if (nodeIds.size >= 14) break
         const id = String(rawNode?.id || '').trim()
-        const label = String(rawNode?.label || '').trim()
+        const label = cleanNodeLabel(rawNode?.label)
         if (!id || !label || nodeIds.has(id)) continue
         nodeIds.add(id)
         nodes.push({
           id,
-          label: label.slice(0, 20),
-          sublabel: String(rawNode?.sublabel || '').trim().slice(0, 28),
+          label,
+          sublabel: String(rawNode?.sublabel || '').trim().slice(0, 34),
           focal: Boolean(rawNode?.focal),
         })
       }
       if (nodes.length > 0) {
-        layers.push({ name: layerName.slice(0, 22), nodes })
+        layers.push({ name: layerName, nodes })
       }
     }
   }
@@ -327,19 +337,19 @@ function sanitizeDiagram(rawDiagram, fallbackModules, moduleEdges) {
       nodeIds.add(id)
       return {
         id,
-        label: m.name.slice(0, 18),
+        label: cleanNodeLabel(m.name),
         sublabel: m.keyFiles[0] || '',
         focal,
       }
     }
     layers.push({
       name: '核心入口与上层模块',
-      nodes: topMods.slice(0, 4).map((m, i) => mkNode(m, i, i === 0)),
+      nodes: topMods.slice(0, 5).map((m, i) => mkNode(m, i, i === 0)),
     })
     if (botMods.length > 0) {
       layers.push({
         name: '底层服务与基础设施',
-        nodes: botMods.slice(0, 4).map((m, i) => mkNode(m, chunk + i, false)),
+        nodes: botMods.slice(0, 5).map((m, i) => mkNode(m, chunk + i, false)),
       })
     }
   }
@@ -362,7 +372,7 @@ function sanitizeDiagram(rawDiagram, fallbackModules, moduleEdges) {
   const seenEdges = new Set()
   if (Array.isArray(rawDiagram?.edges)) {
     for (const e of rawDiagram.edges) {
-      if (edges.length >= 12) break
+      if (edges.length >= 18) break
       const from = String(e?.from || '').trim()
       const to = String(e?.to || '').trim()
       if (!from || !to || from === to || !nodeIds.has(from) || !nodeIds.has(to)) continue
@@ -443,10 +453,11 @@ export async function generateRepoAtlas({ staticInfo, model }) {
     `}`,
     ``,
     `架构图严格规范：`,
-    `1. diagram.layers 按调用方向**自顶向下分 2-4 层**（上层调用下层），总节点控制在 **5-9 个**（每层 1-4 个节点），把全系统最核心的 **1-2 个中枢节点标为 focal: true**（其余为 false）。`,
-    `2. diagram.edges 控制在 **5-11 条**核心调用/数据流连线（尽量自上而下跨层连接，异步/可选/回调连接设 dashed: true）。`,
-    `3. modules 给出 3-6 个架构分区；readingPath 给出 5-8 步精读路线。所有 keyFiles 和 readingPath[].path 必须原样取自下方【可选真实文件路径】，严禁编造！`,
-    `4. 全程使用简体中文（sublabel 与代码路径保留英文原名），直击要害，不要套话。`,
+    `1. diagram.layers 按调用方向**自顶向下分 2-5 层**（上层调用下层），覆盖仓库全部核心子包/模块（6-14 个节点，每层 1-5 个），把全系统最核心的 **1-2 个中枢节点标为 focal: true**（其余为 false）。`,
+    `2. 节点的 label 只写干净的模块名称（严禁在 label 里加括号写目录路径，目录路径统一填在 sublabel 里！）。`,
+    `3. diagram.edges 完整画出模块间的核心调用与依赖连线（6-16 条，严禁漏画孤立节点；异步/可选连接设 dashed: true）。`,
+    `4. modules 给出 3-8 个架构分区；readingPath 给出 5-8 步精读路线。所有 keyFiles 和 readingPath[].path 必须原样取自下方【可选真实文件路径】，严禁编造！`,
+    `5. 全程使用简体中文（sublabel 与代码路径保留英文原名），直击要害，不要套话。`,
   ].join('\n')
 
   const subPkgLines = (staticInfo.subPackages || []).map((sp) => {
@@ -544,7 +555,7 @@ export async function generateRepoAtlas({ staticInfo, model }) {
     estimated: input === 0 && output === 0,
   }
 
-  const diagram = sanitizeDiagram(parsed.diagram, modules, staticInfo.moduleEdges)
+  const diagram = sanitizeDiagram(parsed.diagram, modules)
 
   return {
     tagline: String(parsed.tagline || '').trim(),

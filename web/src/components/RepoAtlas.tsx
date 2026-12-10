@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import type { DiagramInput } from '../lib/archLayout'
+import { formatDuration } from '../lib/format'
 import type { AtlasResponse } from '../types'
 import { ArchitectureDiagram } from './ArchitectureDiagram'
 
@@ -35,40 +36,8 @@ export function RepoAtlas({
   const { staticInfo, atlas } = data
 
   const resolvedDiagram = useMemo<DiagramInput | null>(() => {
-    if (!atlas) return null
-    if (atlas.diagram && atlas.diagram.layers.length > 0) return atlas.diagram
-    if (atlas.modules.length === 0) return null
-    // Client fallback for legacy cached atlas entries without `diagram`
-    const half = Math.ceil(atlas.modules.length / 2)
-    const top = atlas.modules.slice(0, half).slice(0, 4)
-    const bot = atlas.modules.slice(half).slice(0, 4)
-    const layers = [
-      {
-        name: '入口与核心层',
-        nodes: top.map((m, i) => ({
-          id: `fb${i + 1}`,
-          label: m.name.slice(0, 14),
-          sublabel: m.keyFiles[0] || '',
-          focal: i === 0,
-        })),
-      },
-    ]
-    if (bot.length > 0) {
-      layers.push({
-        name: '服务与支撑层',
-        nodes: bot.map((m, i) => ({
-          id: `fb${half + i + 1}`,
-          label: m.name.slice(0, 14),
-          sublabel: m.keyFiles[0] || '',
-          focal: false,
-        })),
-      })
-    }
-    const edges =
-      bot.length > 0
-        ? bot.map((_, i) => ({ from: 'fb1', to: `fb${half + i + 1}`, label: '' }))
-        : []
-    return { layers, edges }
+    if (!atlas?.diagram || atlas.diagram.layers.length === 0) return null
+    return atlas.diagram
   }, [atlas])
 
   return (
@@ -91,7 +60,7 @@ export function RepoAtlas({
               <>
                 <span className="status-pill cached">
                   {atlas.provider}
-                  {atlas.elapsedMs ? ` · ${(atlas.elapsedMs / 1000).toFixed(1)}s` : ''}
+                  {atlas.elapsedMs ? ` · ${formatDuration(atlas.elapsedMs)}` : ''}
                 </span>
                 <button
                   type="button"
