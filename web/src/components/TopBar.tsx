@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { RecentRepoItem } from '../types'
+import type { OllamaStatus, RecentRepoItem } from '../types'
 import { RepoSwitcher } from './RepoSwitcher'
 
 interface TopBarProps {
@@ -13,6 +13,9 @@ interface TopBarProps {
   onToggleAutoAnalyze: (v: boolean) => void
   provider: string
   availableProviders: string[]
+  ollamaStatus: OllamaStatus
+  recommendedModel: string
+  onRecheckOllama: () => void
   onChangeProvider: (p: string) => void
   canAnalyze: boolean
   isBusy: boolean
@@ -36,6 +39,9 @@ export function TopBar({
   onToggleAutoAnalyze,
   provider,
   availableProviders,
+  ollamaStatus,
+  recommendedModel,
+  onRecheckOllama,
   onChangeProvider,
   canAnalyze,
   isBusy,
@@ -116,18 +122,18 @@ export function TopBar({
 
         <button
           type="button"
-          className="btn-icon prompt-trigger"
-          title={isCustomPrompt ? '提示词（已自定义）' : '提示词'}
-          aria-label="提示词设置"
+          className={`prompt-btn ${isCustomPrompt ? 'is-custom' : ''}`}
+          title={isCustomPrompt ? '提示词设置（已自定义）' : '提示词设置'}
           onClick={onOpenPrompts}
         >
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H13.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            <circle cx="5.5" cy="4.5" r="1.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.4" />
-            <circle cx="10.5" cy="8" r="1.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.4" />
-            <circle cx="6.5" cy="11.5" r="1.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H13.5" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+            <circle cx="5.5" cy="4.5" r="1.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.45" />
+            <circle cx="10.5" cy="8" r="1.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.45" />
+            <circle cx="6.5" cy="11.5" r="1.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.45" />
           </svg>
-          {isCustomPrompt && <span className="custom-dot" />}
+          <span>提示词</span>
+          {isCustomPrompt && <span className="prompt-dot" />}
         </button>
 
         <span className="ctrl-sep" aria-hidden="true" />
@@ -152,11 +158,23 @@ export function TopBar({
             className={`model-trigger ${menuOpen ? 'is-open' : ''}`}
             aria-haspopup="listbox"
             aria-expanded={menuOpen}
-            title="切换本地 Ollama 模型"
+            title={
+              ollamaStatus === 'ready'
+                ? '切换本地 Ollama 模型'
+                : ollamaStatus === 'no_models'
+                  ? `尚未安装本地模型，请运行 ollama pull ${recommendedModel}`
+                  : '未连接到本地 Ollama (127.0.0.1:11434)'
+            }
             onClick={() => setMenuOpen((v) => !v)}
           >
-            <span className="model-dot" aria-hidden="true" />
-            <span className="model-current">{provider}</span>
+            <span className={`model-dot status-${ollamaStatus}`} aria-hidden="true" />
+            <span className="model-current">
+              {ollamaStatus === 'ready'
+                ? provider
+                : ollamaStatus === 'no_models'
+                  ? '未安装模型'
+                  : 'Ollama 未连接'}
+            </span>
             <svg
               className="select-chevron"
               width="11"
@@ -177,42 +195,75 @@ export function TopBar({
 
           {menuOpen && (
             <div className="model-menu" role="listbox" aria-label="本地模型列表">
-              {availableProviders.map((p) => {
-                const selected = p === provider
-                return (
+              {ollamaStatus === 'ready' ? (
+                <>
+                  {availableProviders.map((p) => {
+                    const selected = p === provider
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={`model-option ${selected ? 'is-selected' : ''}`}
+                        onClick={() => {
+                          setMenuOpen(false)
+                          if (p !== provider) onChangeProvider(p)
+                        }}
+                      >
+                        <span className="model-option-name">{p}</span>
+                        {selected && (
+                          <svg
+                            className="model-check"
+                            width="13"
+                            height="13"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M3.5 8.5L6.5 11.5L12.5 4.8"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    )
+                  })}
                   <button
-                    key={p}
                     type="button"
-                    role="option"
-                    aria-selected={selected}
-                    className={`model-option ${selected ? 'is-selected' : ''}`}
+                    className="model-refresh-btn"
                     onClick={() => {
+                      onRecheckOllama()
                       setMenuOpen(false)
-                      if (p !== provider) onChangeProvider(p)
                     }}
                   >
-                    <span className="model-option-name">{p}</span>
-                    {selected && (
-                      <svg
-                        className="model-check"
-                        width="13"
-                        height="13"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M3.5 8.5L6.5 11.5L12.5 4.8"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    )}
+                    ↻ 刷新模型列表
                   </button>
-                )
-              })}
+                </>
+              ) : (
+                <div className="model-empty-hint">
+                  <div className="model-empty-title">
+                    {ollamaStatus === 'offline' ? '本地 Ollama 服务未启动' : '本地暂无已拉取模型'}
+                  </div>
+                  <code className="model-empty-cmd">
+                    {ollamaStatus === 'offline' ? 'ollama serve' : `ollama pull ${recommendedModel}`}
+                  </code>
+                  <button
+                    type="button"
+                    className="model-refresh-btn"
+                    onClick={() => {
+                      onRecheckOllama()
+                      setMenuOpen(false)
+                    }}
+                  >
+                    ↻ 重新检测
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -221,8 +272,12 @@ export function TopBar({
           <button
             type="button"
             className="btn-run"
-            disabled={!canAnalyze || isBusy}
-            title="解读当前文件"
+            disabled={!canAnalyze || isBusy || ollamaStatus !== 'ready'}
+            title={
+              ollamaStatus !== 'ready'
+                ? `请先准备本地模型 (ollama pull ${recommendedModel})`
+                : '解读当前文件'
+            }
             onClick={onAnalyze}
           >
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -236,8 +291,12 @@ export function TopBar({
           <button
             type="button"
             className="btn-icon"
-            disabled={!canAnalyze || isBusy}
-            title="强制重算（忽略缓存）"
+            disabled={!canAnalyze || isBusy || ollamaStatus !== 'ready'}
+            title={
+              ollamaStatus !== 'ready'
+                ? `请先准备本地模型 (ollama pull ${recommendedModel})`
+                : '强制重算（忽略缓存）'
+            }
             aria-label="强制重算"
             onClick={onReanalyze}
           >

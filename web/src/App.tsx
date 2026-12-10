@@ -14,6 +14,7 @@ import {
 } from './api/client'
 import { CodeReader } from './components/CodeReader'
 import { FileTree } from './components/FileTree'
+import { OllamaSetupBanner } from './components/OllamaSetupBanner'
 import { PromptModal } from './components/PromptModal'
 import { RepoAtlas } from './components/RepoAtlas'
 import { TopBar } from './components/TopBar'
@@ -22,6 +23,7 @@ import type {
   AtlasResponse,
   FileAnnotation,
   FileResponse,
+  OllamaStatus,
   RecentRepoItem,
   TreeNode,
 } from './types'
@@ -42,7 +44,10 @@ export function App() {
   const [repoName, setRepoName] = useState('')
   const [recentRepos, setRecentRepos] = useState<RecentRepoItem[]>([])
   const [provider, setProvider] = useState('qwen3:14b')
-  const [availableProviders, setAvailableProviders] = useState<string[]>(['qwen3:14b'])
+  const [availableProviders, setAvailableProviders] = useState<string[]>([])
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus>('ready')
+  const [recommendedModel, setRecommendedModel] = useState('qwen3:14b')
+  const [recheckingOllama, setRecheckingOllama] = useState(false)
   const [tree, setTree] = useState<TreeNode[]>([])
   const [cachedPaths, setCachedPaths] = useState<Set<string>>(new Set())
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set())
@@ -103,27 +108,39 @@ export function App() {
     [],
   )
 
+  const refreshMeta = useCallback(
+    async (reloadData = false) => {
+      setRecheckingOllama(true)
+      try {
+        const meta = await fetchMeta()
+        setRootDir(meta.rootDir)
+        setRepoName(meta.repoName)
+        setRecentRepos(meta.recentRepos || [])
+        setOllamaStatus(meta.ollamaStatus || (meta.availableProviders.length ? 'ready' : 'no_models'))
+        if (meta.recommendedModel) setRecommendedModel(meta.recommendedModel)
+        setAvailableProviders(meta.availableProviders)
+        setProvider(meta.defaultProvider)
+        if (reloadData) {
+          await Promise.all([loadTree(meta.defaultProvider), loadAtlas(meta.defaultProvider)])
+        }
+      } finally {
+        setRecheckingOllama(false)
+      }
+    },
+    [loadTree, loadAtlas],
+  )
+
   useEffect(() => {
-    fetchMeta().then((meta) => {
-      setRootDir(meta.rootDir)
-      setRepoName(meta.repoName)
-      setRecentRepos(meta.recentRepos || [])
-      setProvider(meta.defaultProvider)
-      setAvailableProviders(
-        meta.availableProviders.length ? meta.availableProviders : [meta.defaultProvider],
-      )
-      void loadTree(meta.defaultProvider)
-      void loadAtlas(meta.defaultProvider)
-    })
+    void refreshMeta(true)
     fetchUsage()
       .then((u) => {
         if (u.todayTokens > 0) setSessionTokens(u.todayTokens)
       })
       .catch(() => {})
-    fetchPrompts()
+      fetchPrompts()
       .then((p) => setIsCustomPrompt(p.isCustom))
       .catch(() => {})
-  }, [loadTree, loadAtlas])
+  }, [refreshMeta])
 
   const cancelAnalysis = useCallback((targetPath: string, model: string) => {
     const key = makeJobKey(model, targetPath)
@@ -425,6 +442,9 @@ export function App() {
         onToggleAutoAnalyze={setAutoAnalyze}
         provider={provider}
         availableProviders={availableProviders}
+        ollamaStatus={ollamaStatus}
+        recommendedModel={recommendedModel}
+        onRecheckOllama={() => void refreshMeta(true)}
         onChangeProvider={handleChangeProvider}
         canAnalyze={Boolean(currentFile)}
         isBusy={Boolean(activeJob)}
@@ -435,6 +455,12 @@ export function App() {
         onOpenPrompts={() => setPromptModalOpen(true)}
         onGoHome={() => setCurrentFile(null)}
         isHome={!currentFile}
+      />
+      <OllamaSetupBanner
+        status={ollamaStatus}
+        recommendedModel={recommendedModel}
+        rechecking={recheckingOllama}
+        onRecheck={() => void refreshMeta(true)}
       />
 
       <div className="layout">
@@ -467,6 +493,7 @@ export function App() {
           <RepoAtlas
             data={atlasData}
             cachedPaths={cachedPaths}
+            canUseModel={ollamaStatus === 'ready'}
             generating={atlasGenerating}
             error={atlasError}
             onGenerate={(force) => void handleGenerateAtlas(force)}

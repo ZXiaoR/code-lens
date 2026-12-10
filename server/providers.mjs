@@ -19,17 +19,42 @@ export function getOllamaBaseUrl() {
   return (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/+$/, '')
 }
 
-export async function listOllamaModels(fallbackModel) {
+export async function inspectOllamaStatus(preferredModel = 'qwen3:14b') {
   try {
-    const res = await fetch(`${getOllamaBaseUrl()}/api/tags`)
-    if (!res.ok) return [fallbackModel]
+    const res = await fetch(`${getOllamaBaseUrl()}/api/tags`, {
+      signal: AbortSignal.timeout(2000),
+    })
+    if (!res.ok) {
+      return { status: 'offline', models: [], selectedModel: preferredModel }
+    }
     const data = await res.json()
-    const names = (data?.models || []).map((m) => m.name).filter(Boolean)
-    if (names.length === 0) return [fallbackModel]
-    return names.includes(fallbackModel) ? names : [fallbackModel, ...names]
+    const models = (data?.models || []).map((m) => m.name).filter(Boolean)
+    if (models.length === 0) {
+      return { status: 'no_models', models: [], selectedModel: preferredModel }
+    }
+    const selectedModel = models.includes(preferredModel) ? preferredModel : models[0]
+    return { status: 'ready', models, selectedModel }
   } catch {
-    return [fallbackModel]
+    return { status: 'offline', models: [], selectedModel: preferredModel }
   }
+}
+
+export async function listOllamaModels(fallbackModel) {
+  const info = await inspectOllamaStatus(fallbackModel)
+  return info.models
+}
+
+export function formatOllamaHttpError(status, errText, model) {
+  let msg = String(errText || '').trim()
+  try {
+    const parsed = JSON.parse(msg)
+    if (parsed?.error) msg = String(parsed.error)
+  } catch {}
+
+  if (status === 404 || /not found/i.test(msg)) {
+    return `本地尚未安装模型 "${model}"，请先在终端执行：ollama pull ${model}`
+  }
+  return `Ollama 服务返回异常 (${status})：${msg.slice(0, 220)}`
 }
 
 function buildPass1Prompt(relPath, overviewInstruction) {
@@ -153,7 +178,7 @@ async function callOllama({
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
-    throw new Error(`Ollama 返回 ${res.status}: ${errText.slice(0, 300)}`)
+    throw new Error(formatOllamaHttpError(res.status, errText, model))
   }
 
   const data = await res.json()
@@ -448,7 +473,7 @@ export async function askAboutBlockWithOllama({
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
-    throw new Error(`Ollama 返回 ${res.status}: ${errText.slice(0, 300)}`)
+    throw new Error(formatOllamaHttpError(res.status, errText, model))
   }
 
   const data = await res.json()

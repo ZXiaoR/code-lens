@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { getOllamaBaseUrl } from './providers.mjs'
+import { formatOllamaHttpError, getOllamaBaseUrl } from './providers.mjs'
 import { resolveImportTarget, scanTree } from './tree.mjs'
 
 const CACHE_DIR = path.join(os.homedir(), '.code-lens-cache')
@@ -316,7 +316,7 @@ export async function generateRepoAtlas({ staticInfo, model }) {
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
-    throw new Error(`Ollama 返回 ${res.status}: ${errText.slice(0, 300)}`)
+    throw new Error(formatOllamaHttpError(res.status, errText, model))
   }
 
   const data = await res.json()

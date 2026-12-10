@@ -4,7 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { hashContent, readCache, writeCache } from '../server/cache.mjs'
-import { chunkSourceIntoBlocks, createAsyncQueue } from '../server/providers.mjs'
+import {
+  chunkSourceIntoBlocks,
+  createAsyncQueue,
+  formatOllamaHttpError,
+} from '../server/providers.mjs'
 import {
   resolveImportTarget,
   resolveSafePath,
@@ -205,4 +209,13 @@ test('createAsyncQueue serializes FIFO tasks and immediately cancels queued task
   assert.equal(await p1, 1)
   assert.equal(await p3, 3)
   assert.deepEqual(order, ['start-1', 'end-1', 'start-3'])
+})
+
+test('formatOllamaHttpError translates missing model 404 into actionable pull command', () => {
+  const msg = formatOllamaHttpError(
+    404,
+    '{"error":"model \\"qwen3:14b\\" not found, try pulling it first"}',
+    'qwen3:14b',
+  )
+  assert.ok(msg.includes('ollama pull qwen3:14b'))
 })

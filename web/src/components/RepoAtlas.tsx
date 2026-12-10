@@ -3,6 +3,7 @@ import type { AtlasResponse } from '../types'
 interface RepoAtlasProps {
   data: AtlasResponse | null
   cachedPaths: Set<string>
+  canUseModel: boolean
   generating: boolean
   error: string
   onGenerate: (force: boolean) => void
@@ -12,6 +13,7 @@ interface RepoAtlasProps {
 export function RepoAtlas({
   data,
   cachedPaths,
+  canUseModel,
   generating,
   error,
   onGenerate,
@@ -54,8 +56,8 @@ export function RepoAtlas({
                 <button
                   type="button"
                   className="btn-icon"
-                  disabled={generating}
-                  title="重新生成全局路线"
+                  disabled={generating || !canUseModel}
+                  title={canUseModel ? '重新生成全局路线' : '请先启动 Ollama 并拉取模型'}
                   aria-label="重新生成全局路线"
                   onClick={() => onGenerate(true)}
                 >
@@ -74,7 +76,8 @@ export function RepoAtlas({
               <button
                 type="button"
                 className="btn-run"
-                disabled={generating}
+                disabled={generating || !canUseModel}
+                title={canUseModel ? '调用本地模型生成全局精读路线' : '请先启动 Ollama 并拉取本地模型'}
                 onClick={() => onGenerate(false)}
               >
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">

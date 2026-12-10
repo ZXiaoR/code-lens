@@ -61,11 +61,15 @@ export interface RecentRepoItem {
   name: string
 }
 
+export type OllamaStatus = 'ready' | 'no_models' | 'offline'
+
 export interface MetaResponse {
   rootDir: string
   repoName: string
   defaultProvider: string
   availableProviders: string[]
+  ollamaStatus?: OllamaStatus
+  recommendedModel?: string
   recentRepos?: RecentRepoItem[]
 }
 

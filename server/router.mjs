@@ -29,7 +29,7 @@ import {
 import {
   analyzeFileWithOllama,
   askAboutBlockWithOllama,
-  listOllamaModels,
+  inspectOllamaStatus,
 } from './providers.mjs'
 import {
   resolveImportTarget,
@@ -124,12 +124,14 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
 
     try {
       if (req.method === 'GET' && url.pathname === '/api/meta') {
-        const models = await listOllamaModels(defaultModel)
+        const ollama = await inspectOllamaStatus(defaultModel)
         return sendJson(res, 200, {
           rootDir,
           repoName: path.basename(rootDir),
-          defaultProvider: defaultModel,
-          availableProviders: models,
+          defaultProvider: ollama.selectedModel,
+          availableProviders: ollama.models,
+          ollamaStatus: ollama.status,
+          recommendedModel: defaultModel,
           recentRepos: formatRecentRepos(),
         })
       }
