@@ -42,7 +42,57 @@ function extractImportSpecs(content) {
 
 function topModuleOf(relPath) {
   const parts = relPath.split('/')
+  if ((parts[0] === 'packages' || parts[0] === 'apps' || parts[0] === 'services') && parts.length > 2) {
+    return `${parts[0]}/${parts[1]}`
+  }
   return parts.length > 1 ? parts[0] : '(root)'
+}
+
+function scanSubPackages(rootDir, allFiles) {
+  const pkgJsonFiles = allFiles.filter(
+    (f) => f.endsWith('/package.json') && f.split('/').length <= 3,
+  )
+  const rawPkgs = []
+  const nameToDir = new Map()
+
+  for (const rel of pkgJsonFiles) {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(rootDir, rel), 'utf-8'))
+      const dir = path.dirname(rel)
+      const pkgName = String(data.name || dir)
+      const desc = String(data.description || '').slice(0, 100)
+      const deps = {
+        ...(data.dependencies || {}),
+        ...(data.peerDependencies || {}),
+      }
+      rawPkgs.push({ dir, pkgName, desc, depNames: Object.keys(deps) })
+      nameToDir.set(pkgName, dir)
+    } catch {}
+  }
+
+  // Also detect nested go.mod / Cargo.toml sub-services
+  for (const rel of allFiles) {
+    if ((rel.endsWith('/go.mod') || rel.endsWith('/Cargo.toml')) && rel.split('/').length <= 3) {
+      const dir = path.dirname(rel)
+      if (!rawPkgs.some((p) => p.dir === dir)) {
+        rawPkgs.push({
+          dir,
+          pkgName: dir,
+          desc: rel.endsWith('go.mod') ? 'Go 模块' : 'Rust Crate',
+          depNames: [],
+        })
+      }
+    }
+  }
+
+  return rawPkgs.slice(0, 18).map((p) => ({
+    dir: p.dir,
+    pkgName: p.pkgName,
+    description: p.desc,
+    internalDeps: p.depNames
+      .map((d) => nameToDir.get(d))
+      .filter((targetDir) => targetDir && targetDir !== p.dir),
+  }))
 }
 
 export function scanRepoStatic(rootDir) {
@@ -121,6 +171,14 @@ export function scanRepoStatic(rootDir) {
     if (outCount > 0) outbound.set(relPath, outCount)
   }
 
+  const subPackages = scanSubPackages(rootDir, allFiles)
+  for (const sp of subPackages) {
+    for (const targetDir of sp.internalDeps) {
+      const key = `${sp.dir}->${targetDir}`
+      edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1)
+    }
+  }
+
   const topHubs = Array.from(inbound.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
@@ -182,7 +240,7 @@ export function scanRepoStatic(rootDir) {
   }
 
   const repoHash = fingerprint
-    .update(JSON.stringify({ readmeExcerpt, stack, modules, entrypoints, topHubs, moduleEdges }))
+    .update(JSON.stringify({ readmeExcerpt, stack, modules, subPackages, entrypoints, topHubs, moduleEdges }))
     .digest('hex').slice(0, 14)
 
   return {
@@ -192,6 +250,7 @@ export function scanRepoStatic(rootDir) {
     totalCodeFiles: codeFiles.length,
     stack,
     modules,
+    subPackages,
     entrypoints,
     topHubs,
     moduleEdges,
@@ -230,6 +289,110 @@ function extractJson(raw) {
   return JSON.parse(candidate.slice(s, e + 1))
 }
 
+function sanitizeDiagram(rawDiagram, fallbackModules, moduleEdges) {
+  const layers = []
+  const nodeIds = new Set()
+
+  if (Array.isArray(rawDiagram?.layers)) {
+    for (const rawLayer of rawDiagram.layers.slice(0, 4)) {
+      const layerName = String(rawLayer?.name || '').trim()
+      if (!layerName || !Array.isArray(rawLayer?.nodes)) continue
+      const nodes = []
+      for (const rawNode of rawLayer.nodes.slice(0, 4)) {
+        if (nodeIds.size >= 9) break
+        const id = String(rawNode?.id || '').trim()
+        const label = String(rawNode?.label || '').trim()
+        if (!id || !label || nodeIds.has(id)) continue
+        nodeIds.add(id)
+        nodes.push({
+          id,
+          label: label.slice(0, 20),
+          sublabel: String(rawNode?.sublabel || '').trim().slice(0, 28),
+          focal: Boolean(rawNode?.focal),
+        })
+      }
+      if (nodes.length > 0) {
+        layers.push({ name: layerName.slice(0, 22), nodes })
+      }
+    }
+  }
+
+  // Fallback: synthesize a clean 2-3 layer diagram from modules if LLM omitted diagram
+  if (layers.length === 0 && fallbackModules.length > 0) {
+    const chunk = Math.ceil(fallbackModules.length / 2)
+    const topMods = fallbackModules.slice(0, chunk)
+    const botMods = fallbackModules.slice(chunk)
+    const mkNode = (m, idx, focal) => {
+      const id = `m${idx + 1}`
+      nodeIds.add(id)
+      return {
+        id,
+        label: m.name.slice(0, 18),
+        sublabel: m.keyFiles[0] || '',
+        focal,
+      }
+    }
+    layers.push({
+      name: '核心入口与上层模块',
+      nodes: topMods.slice(0, 4).map((m, i) => mkNode(m, i, i === 0)),
+    })
+    if (botMods.length > 0) {
+      layers.push({
+        name: '底层服务与基础设施',
+        nodes: botMods.slice(0, 4).map((m, i) => mkNode(m, chunk + i, false)),
+      })
+    }
+  }
+
+  // Enforce 1-2 focal accent nodes max (diagram-design rule)
+  const allNodes = layers.flatMap((l) => l.nodes)
+  let focalCount = 0
+  for (const n of allNodes) {
+    if (n.focal) {
+      focalCount++
+      if (focalCount > 2) n.focal = false
+    }
+  }
+  if (focalCount === 0 && allNodes.length > 0) {
+    const midIdx = Math.min(allNodes.length - 1, Math.floor(allNodes.length / 2))
+    allNodes[midIdx].focal = true
+  }
+
+  const edges = []
+  const seenEdges = new Set()
+  if (Array.isArray(rawDiagram?.edges)) {
+    for (const e of rawDiagram.edges) {
+      if (edges.length >= 12) break
+      const from = String(e?.from || '').trim()
+      const to = String(e?.to || '').trim()
+      if (!from || !to || from === to || !nodeIds.has(from) || !nodeIds.has(to)) continue
+      const key = `${from}->${to}`
+      if (seenEdges.has(key)) continue
+      seenEdges.add(key)
+      edges.push({
+        from,
+        to,
+        label: String(e?.label || '').trim().slice(0, 12),
+        dashed: Boolean(e?.dashed),
+      })
+    }
+  }
+
+  // If no valid edges came back, connect adjacent layers cleanly or map moduleEdges
+  if (edges.length === 0 && layers.length >= 2) {
+    for (let i = 0; i < layers.length - 1; i++) {
+      const src = layers[i].nodes[0]
+      for (const dst of layers[i + 1].nodes.slice(0, 3)) {
+        if (src && dst && edges.length < 10) {
+          edges.push({ from: src.id, to: dst.id, label: '', dashed: false })
+        }
+      }
+    }
+  }
+
+  return layers.length > 0 ? { layers, edges } : null
+}
+
 export async function generateRepoAtlas({ staticInfo, model }) {
   const startedAt = Date.now()
   const baseUrl = getOllamaBaseUrl()
@@ -240,11 +403,29 @@ export async function generateRepoAtlas({ staticInfo, model }) {
   staticInfo.modules.forEach((m) => m.sampleFiles.forEach((f) => candidatePaths.add(f)))
 
   const systemPrompt = [
-    `你是一位资深架构师，正在为刚接手代码仓库 "${staticInfo.repoName}" 的工程师规划「全局架构认知与推荐精读路线」。`,
-    `请根据提供的仓库静态扫描信息，输出 1 个严格合法的简体中文 JSON 对象（不要 markdown 围栏）：`,
+    `你是一位资深架构师，正在为代码仓库 "${staticInfo.repoName}" 绘制「分层全局架构图」与「推荐精读路线」。`,
+    `请根据提供的仓库静态扫描与子包依赖信息，输出 1 个严格合法的简体中文 JSON 对象（不要 markdown 围栏）：`,
     `{`,
     `  "tagline": "1-2 句话讲清这个仓库解决什么问题、整体架构形态",`,
-    `  "architectureFlow": "用箭头串起全仓库的核心数据/控制流，例如：CLI/Web 入口 -> 控制面路由 -> 执行引擎 -> 存储/缓存",`,
+    `  "architectureFlow": "用箭头串起全仓库核心数据/控制流，例如：CLI/Web 入口 -> 核心编排循环 -> 模型与工具适配 -> 存储/状态",`,
+    `  "diagram": {`,
+    `    "layers": [`,
+    `      {`,
+    `        "name": "自顶向下的架构层名（如：交互与入口层 / 核心编排层 / 底层模型与工具层）",`,
+    `        "nodes": [`,
+    `          {`,
+    `            "id": "n1",`,
+    `            "label": "组件简短名称（中文或核心模块名，≤10字）",`,
+    `            "sublabel": "对应目录或包路径（英文如 packages/agent）",`,
+    `            "focal": false`,
+    `          }`,
+    `        ]`,
+    `      }`,
+    `    ],`,
+    `    "edges": [`,
+    `      { "from": "n1", "to": "n2", "label": "调用关系（≤6字，如 事件流 / 工具调用，明显则留空）", "dashed": false }`,
+    `    ]`,
+    `  },`,
     `  "modules": [`,
     `    {`,
     `      "name": "模块名（中文职责 + 目录名）",`,
@@ -254,23 +435,31 @@ export async function generateRepoAtlas({ staticInfo, model }) {
     `  ],`,
     `  "readingPath": [`,
     `    {`,
-    `      "title": "第 1 步要弄懂的核心问题（用动作/目标命名）",`,
+    `      "title": "这一步要弄懂的核心问题（用动作/目标命名）",`,
     `      "path": "必须从下方真实文件路径中选择 1 个文件",`,
-    `      "focus": "打开这个文件后重点看哪部分、带着什么问题读" `,
+    `      "focus": "打开这个文件后重点看哪部分、带着什么问题读"`,
     `    }`,
     `  ]`,
     `}`,
     ``,
-    `严格要求：`,
-    `1. modules 给出 3-6 个高层架构分区；readingPath 给出 5-8 步循序渐进的精读路线（先入口/边界 → 再核心主干 → 再关键支撑模块）。`,
-    `2. 所有 keyFiles 和 readingPath[].path 必须原样取自下方【可选真实文件路径】，严禁编造不存在的文件名！`,
-    `3. 全程使用简体中文，直击要害，不要空话套话。`,
+    `架构图严格规范：`,
+    `1. diagram.layers 按调用方向**自顶向下分 2-4 层**（上层调用下层），总节点控制在 **5-9 个**（每层 1-4 个节点），把全系统最核心的 **1-2 个中枢节点标为 focal: true**（其余为 false）。`,
+    `2. diagram.edges 控制在 **5-11 条**核心调用/数据流连线（尽量自上而下跨层连接，异步/可选/回调连接设 dashed: true）。`,
+    `3. modules 给出 3-6 个架构分区；readingPath 给出 5-8 步精读路线。所有 keyFiles 和 readingPath[].path 必须原样取自下方【可选真实文件路径】，严禁编造！`,
+    `4. 全程使用简体中文（sublabel 与代码路径保留英文原名），直击要害，不要套话。`,
   ].join('\n')
+
+  const subPkgLines = (staticInfo.subPackages || []).map((sp) => {
+    const depStr = sp.internalDeps.length ? ` -> 依赖内部包: ${sp.internalDeps.join(', ')}` : ''
+    const descStr = sp.description ? ` (${sp.description})` : ''
+    return `- ${sp.dir} [${sp.pkgName}]${descStr}${depStr}`
+  })
 
   const userContent = [
     `【仓库名】${staticInfo.repoName}（共 ${staticInfo.totalCodeFiles} 个源码文件，技术栈：${staticInfo.stack.join(', ') || '未知'}）`,
     staticInfo.readmeExcerpt ? `\n【README 节选】\n${staticInfo.readmeExcerpt}` : '',
-    `\n【顶层目录统计】`,
+    subPkgLines.length ? `\n【Monorepo 子包与内部依赖关系】\n${subPkgLines.join('\n')}` : '',
+    `\n【模块目录统计】`,
     ...staticInfo.modules.map(
       (m) => `- ${m.name}/ (${m.codeCount} 源码文件): ${m.sampleFiles.join(', ')}`,
     ),
@@ -306,7 +495,7 @@ export async function generateRepoAtlas({ staticInfo, model }) {
         options: {
           temperature: 0.15,
           num_ctx: 12288,
-          num_predict: 2048,
+          num_predict: 3072,
         },
       }),
     })
@@ -355,9 +544,12 @@ export async function generateRepoAtlas({ staticInfo, model }) {
     estimated: input === 0 && output === 0,
   }
 
+  const diagram = sanitizeDiagram(parsed.diagram, modules, staticInfo.moduleEdges)
+
   return {
     tagline: String(parsed.tagline || '').trim(),
     architectureFlow: String(parsed.architectureFlow || '').trim(),
+    diagram,
     modules,
     readingPath,
     provider: model,

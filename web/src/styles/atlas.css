@@ -291,3 +291,113 @@
   font-size: 0.7rem;
   color: var(--ink-3);
 }
+
+/* ── Interactive Editorial Architecture Diagram ─────────────── */
+.arch-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.arch-card.is-fullscreen {
+  width: min(94vw, 1380px);
+  height: 86vh;
+}
+
+.arch-toolbar {
+  height: 40px;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--border);
+  background: #fafafa;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.arch-toolbar-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.arch-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.arch-ctrl-btn,
+.arch-zoom-readout {
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+  color: var(--ink-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+
+.arch-ctrl-btn {
+  width: 26px;
+  font-size: 0.9rem;
+  line-height: 1;
+}
+
+.arch-zoom-readout {
+  padding: 0 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.arch-ctrl-btn:hover,
+.arch-zoom-readout:hover {
+  border-color: rgba(79, 70, 229, 0.35);
+  color: var(--brand);
+  background: #f8fafc;
+}
+
+.arch-viewport {
+  position: relative;
+  width: 100%;
+  min-height: 360px;
+  overflow: hidden;
+  background: #ffffff;
+  cursor: grab;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.5rem;
+}
+
+.arch-card.is-fullscreen .arch-viewport {
+  flex: 1;
+  min-height: 0;
+}
+
+.arch-viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.arch-stage {
+  transform-origin: center center;
+  transition: transform 0.05s linear;
+}
+
+.arch-viewport.is-dragging .arch-stage {
+  transition: none;
+}
+
+.arch-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}

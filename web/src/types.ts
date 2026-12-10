@@ -133,9 +133,18 @@ export interface RepoStaticInfo {
   moduleEdges: { from: string; to: string; count: number }[]
 }
 
+export interface RepoDiagram {
+  layers: {
+    name: string
+    nodes: { id: string; label: string; sublabel?: string; focal?: boolean }[]
+  }[]
+  edges: { from: string; to: string; label?: string; dashed?: boolean }[]
+}
+
 export interface RepoAtlasData {
   tagline: string
   architectureFlow: string
+  diagram?: RepoDiagram | null
   modules: { name: string; role: string; keyFiles: string[] }[]
   readingPath: { title: string; path: string; focus: string }[]
   provider: string

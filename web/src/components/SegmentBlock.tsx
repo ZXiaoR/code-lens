@@ -1,5 +1,6 @@
 import type { CSSProperties, FormEvent, MouseEvent } from 'react'
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { renderMarkdownHtml } from '../lib/markdown'
 import type { CodeSegment } from '../types'
 
 export interface QaItem {
@@ -378,7 +379,14 @@ export function SegmentBlock({
               {qaItems.map((item, idx) => (
                 <div key={idx} className={`qa-item ${item.error ? 'is-err' : ''}`}>
                   <div className="qa-q">Q: {item.question}</div>
-                  <div className="qa-a">{item.answer}</div>
+                  {item.error ? (
+                    <div className="qa-a">{item.answer}</div>
+                  ) : (
+                    <div
+                      className="qa-a qa-md"
+                      dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(item.answer) }}
+                    />
+                  )}
                 </div>
               ))}
               {isAskOpen ? (
