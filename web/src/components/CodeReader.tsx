@@ -295,8 +295,8 @@ export function CodeReader({
   const lines = useMemo(() => (file ? file.content.split('\n') : []), [file?.content])
   const language = useMemo(() => (file ? detectLanguage(file.path) : null), [file?.path])
   const symbolIndex = useMemo(
-    () => (file ? extractFileSymbols(file.content) : null),
-    [file?.content],
+    () => (file ? extractFileSymbols(file.content, file.outline) : null),
+    [file?.content, file?.outline],
   )
   const highlightedLines = useMemo(
     () =>
@@ -309,7 +309,10 @@ export function CodeReader({
   const indentGuides = useMemo(() => computeFileIndentGuides(lines), [lines])
 
   const foldRanges = useMemo(() => {
-    const base = computeFoldRanges(lines)
+    const base =
+      file?.foldRanges && file.foldRanges.length > 0
+        ? new Map<number, number>(file.foldRanges)
+        : computeFoldRanges(lines)
     if (file?.annotation?.segments) {
       for (const seg of file.annotation.segments) {
         if (seg.category === 'setup' && seg.startLine === 1 && seg.endLine > 2 && !base.has(1)) {
@@ -318,7 +321,7 @@ export function CodeReader({
       }
     }
     return base
-  }, [lines, file?.annotation?.segments])
+  }, [lines, file?.foldRanges, file?.annotation?.segments])
 
   const topLevelFoldStarts = useMemo(() => getTopLevelFoldStarts(foldRanges), [foldRanges])
 

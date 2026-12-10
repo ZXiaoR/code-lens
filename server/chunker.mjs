@@ -1,3 +1,5 @@
+import { analyzeSourceAstSync } from './ast.mjs'
+
 export const PALETTE = {
   setup:  { color: '#94a3b8', tint: '#f8fafc' },
   core:   { color: '#4f46e5', tint: '#f5f6ff' },
@@ -590,78 +592,86 @@ function expandTopUnitIntoAtoms(lines, startLine, endLine, kind) {
 
 /**
  * Stage 0: Extracts raw indivisible Atomic Syntax Units `U1 .. UM` covering lines `1..total`.
- * Every function and every class method is guaranteed 100% intact.
+ * Powered by Tree-sitter AST (`server/ast.mjs`) for 35+ languages, with deterministic fallback for plain/unknown files.
  */
-export function extractAtomicUnits(lines) {
+export function extractAtomicUnits(lines, relPath = 'file.ts') {
   const total = lines.length
   if (total === 0) return []
 
-  const topUnits = []
-  const importEnd = findImportSectionEnd(lines)
-  let bodyStart = 1
+  const astResult = analyzeSourceAstSync(lines.join('\n'), relPath)
+  let rawAtoms = astResult.hasAst && Array.isArray(astResult.rawAtoms) ? astResult.rawAtoms : null
 
-  if (importEnd > 0) {
-    topUnits.push({ startLine: 1, endLine: importEnd, kind: 'import' })
-    bodyStart = importEnd + 1
-    while (bodyStart <= total && !lines[bodyStart - 1].trim()) {
-      topUnits[0].endLine = bodyStart
-      bodyStart++
+  if (!rawAtoms) {
+    const topUnits = []
+    const importEnd = findImportSectionEnd(lines)
+    let bodyStart = 1
+
+    if (importEnd > 0) {
+      topUnits.push({ startLine: 1, endLine: importEnd, kind: 'import' })
+      bodyStart = importEnd + 1
+      while (bodyStart <= total && !lines[bodyStart - 1].trim()) {
+        topUnits[0].endLine = bodyStart
+        bodyStart++
+      }
     }
-  }
 
-  if (bodyStart <= total) {
-    const declStarts = [{ startLine: bodyStart, kind: 'minor' }]
-    let braceDepth = 0
-    let parenDepth = 0
-    const scanLine = createDelimiterScanner()
+    if (bodyStart <= total) {
+      const declStarts = [{ startLine: bodyStart, kind: 'minor' }]
+      let braceDepth = 0
+      let parenDepth = 0
+      const scanLine = createDelimiterScanner()
 
-    for (let i = bodyStart - 1; i < total; i++) {
-      const line = lines[i]
-      const prevBrace = braceDepth
-      const prevParen = parenDepth
-      const { braceDelta, parenDelta, startedInMultiline } = scanLine(line)
-      braceDepth = Math.max(0, braceDepth + braceDelta)
-      parenDepth = Math.max(0, parenDepth + parenDelta)
+      for (let i = bodyStart - 1; i < total; i++) {
+        const line = lines[i]
+        const prevBrace = braceDepth
+        const prevParen = parenDepth
+        const { braceDelta, parenDelta, startedInMultiline } = scanLine(line)
+        braceDepth = Math.max(0, braceDepth + braceDelta)
+        parenDepth = Math.max(0, parenDepth + parenDelta)
 
-      if (!startedInMultiline && prevBrace === 0 && prevParen === 0 && !/^\s/.test(line)) {
-        const trimmed = line.trim()
-        const isMajor = MAJOR_DECL_RE.test(trimmed)
-        const isMinor = !isMajor && MINOR_DECL_RE.test(trimmed)
-        if (isMajor || isMinor) {
-          const start = attachLeadingComments(lines, i + 1, bodyStart)
-          const last = declStarts[declStarts.length - 1]
-          if (start > last.startLine) {
-            declStarts.push({ startLine: start, kind: isMajor ? 'major' : 'minor' })
-          } else if (start === last.startLine && isMajor) {
-            last.kind = 'major'
+        if (!startedInMultiline && prevBrace === 0 && prevParen === 0 && !/^\s/.test(line)) {
+          const trimmed = line.trim()
+          const isMajor = MAJOR_DECL_RE.test(trimmed)
+          const isMinor = !isMajor && MINOR_DECL_RE.test(trimmed)
+          if (isMajor || isMinor) {
+            const start = attachLeadingComments(lines, i + 1, bodyStart)
+            const last = declStarts[declStarts.length - 1]
+            if (start > last.startLine) {
+              declStarts.push({ startLine: start, kind: isMajor ? 'major' : 'minor' })
+            } else if (start === last.startLine && isMajor) {
+              last.kind = 'major'
+            }
           }
+        }
+      }
+
+      for (let i = 0; i < declStarts.length; i++) {
+        const s = declStarts[i].startLine
+        const e = i + 1 < declStarts.length ? declStarts[i + 1].startLine - 1 : total
+        if (s <= e) {
+          topUnits.push({ startLine: s, endLine: e, kind: declStarts[i].kind })
         }
       }
     }
 
-    for (let i = 0; i < declStarts.length; i++) {
-      const s = declStarts[i].startLine
-      const e = i + 1 < declStarts.length ? declStarts[i + 1].startLine - 1 : total
-      if (s <= e) {
-        topUnits.push({ startLine: s, endLine: e, kind: declStarts[i].kind })
-      }
-    }
-  }
-
-  const rawAtoms = []
-  for (const u of topUnits) {
-    if (u.kind === 'import') {
-      rawAtoms.push({ startLine: u.startLine, endLine: u.endLine, kind: 'import', scope: null })
-    } else {
-      for (const atom of expandTopUnitIntoAtoms(lines, u.startLine, u.endLine, u.kind)) {
-        rawAtoms.push(atom)
+    rawAtoms = []
+    for (const u of topUnits) {
+      if (u.kind === 'import') {
+        rawAtoms.push({ startLine: u.startLine, endLine: u.endLine, kind: 'import', scope: null })
+      } else {
+        for (const atom of expandTopUnitIntoAtoms(lines, u.startLine, u.endLine, u.kind)) {
+          rawAtoms.push(atom)
+        }
       }
     }
   }
 
   return rawAtoms.map((a, idx) => {
     const code = lines.slice(a.startLine - 1, a.endLine).join('\n')
-    const symbol = a.kind === 'import' ? null : extractSymbolName(code) || a.scope?.symbol || null
+    const symbol =
+      a.kind === 'import'
+        ? null
+        : a.symbol || extractSymbolName(code) || a.scope?.symbol || null
     const { isThin, isHeavyCore, codeLineCount } = classifyAtomComplexity(
       lines,
       a.startLine,
@@ -888,14 +898,14 @@ export function applySemanticSections(lines, atoms, rawSections) {
   return materializeBlocksFromAtomGroups(lines, groups)
 }
 
-export function chunkSourceIntoBlocks(lines) {
-  const atoms = extractAtomicUnits(lines)
+export function chunkSourceIntoBlocks(lines, relPath = 'file.ts') {
+  const atoms = extractAtomicUnits(lines, relPath)
   return materializeBlocksFromAtomGroups(lines, groupAtomsDeterministically(atoms))
 }
 
-export function isAnnotationAlignedToAtoms(segments, lines) {
+export function isAnnotationAlignedToAtoms(segments, lines, relPath = 'file.ts') {
   if (!Array.isArray(segments) || segments.length === 0) return false
-  const atoms = extractAtomicUnits(lines)
+  const atoms = extractAtomicUnits(lines, relPath)
   if (atoms.length === 0) return false
   const validStarts = new Set(atoms.map((a) => a.startLine))
   const validEnds = new Set(atoms.map((a) => a.endLine))

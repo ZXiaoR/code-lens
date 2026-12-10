@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { analyzeSourceAstSync, warmAstForPath } from '../server/ast.mjs'
 import { hashContent, readCache, writeCache } from '../server/cache.mjs'
 import {
   applySemanticSections,
@@ -371,4 +372,95 @@ test('chunkSourceIntoBlocks splits TypeScript classes strictly by atomic complet
     false,
     'mid-method cut must be rejected by isAnnotationAlignedToAtoms',
   )
+})
+
+test('Tree-sitter AST engine accurately extracts foldRanges, outline, and atomic units across TSX/JSX, nested backticks, Rust lifetimes, Go, and Python', async () => {
+  // 1. TypeScript with nested backticks + regex + division (`quoteIfNeeded`)
+  const tsCode = [
+    'function quoteIfNeeded(value: string): string {',
+    '  if (value.length > 0 && !/[^a-zA-Z0-9_\\-./~:@]/.test(value)) {',
+    '    return value;',
+    '  }',
+    "  return `'${value.replace(/'/g, `'\\\\''`)}'`;",
+    '}',
+    '',
+    'export function nextFn(a: number, b: number) {',
+    '  const ratio = a / b / 2;',
+    '  return ratio;',
+    '}',
+  ].join('\n')
+  const tsAst = analyzeSourceAstSync(tsCode, 'util.ts')
+  const tsFolds = new Map(tsAst.foldRanges)
+  assert.equal(tsFolds.get(1), 6)
+  assert.equal(tsFolds.get(2), 4)
+  assert.equal(tsFolds.get(8), 11)
+  assert.deepEqual(
+    tsAst.outline.map((s) => s.name),
+    ['quoteIfNeeded', 'nextFn'],
+  )
+
+  // 2. TSX with JSX closing slashes `</div>`
+  const tsxCode = [
+    'export function Card({ x }: { x: number }) {',
+    '  return (',
+    '    <div className="a/b">',
+    '      <span>{x / 2}</span>',
+    '    </div>',
+    '  )',
+    '}',
+    'export function AfterCard() {',
+    '  return null',
+    '}',
+  ].join('\n')
+  const tsxAst = analyzeSourceAstSync(tsxCode, 'Card.tsx')
+  const tsxFolds = new Map(tsxAst.foldRanges)
+  assert.equal(tsxFolds.get(1), 7)
+  assert.equal(tsxFolds.get(8), 10)
+
+  // 3. Rust lifetimes `'a`
+  const rsCode = [
+    "pub struct Engine<'a> {",
+    "  name: &'a str,",
+    '}',
+    "impl<'a> Engine<'a> {",
+    "  pub fn exec(&'a self) -> &'a str {",
+    '    if !self.name.is_empty() {',
+    '      self.name',
+    '    } else {',
+    '      "empty"',
+    '    }',
+    '  }',
+    '}',
+  ].join('\n')
+  const rsAst = analyzeSourceAstSync(rsCode, 'engine.rs')
+  const rsFolds = new Map(rsAst.foldRanges)
+  assert.equal(rsFolds.get(1), 3)
+  assert.equal(rsFolds.get(4), 12)
+  assert.equal(rsFolds.get(5), 11)
+  assert.ok(rsAst.outline.some((s) => s.name === 'Engine' && s.kind === 'class'))
+  assert.ok(rsAst.outline.some((s) => s.name === 'exec' && s.kind === 'fn'))
+
+  // 4. Python indentation & elif/else chains + on-demand Java grammar loading
+  const pyCode = [
+    'class Worker:',
+    '    def run(self, x):',
+    '        if x > 0:',
+    '            return 1',
+    '        elif x == 0:',
+    '            return 0',
+    '        else:',
+    '            return -1',
+  ].join('\n')
+  const pyAst = analyzeSourceAstSync(pyCode, 'worker.py')
+  const pyFolds = new Map(pyAst.foldRanges)
+  assert.equal(pyFolds.get(1), 8)
+  assert.equal(pyFolds.get(2), 8)
+  assert.equal(pyFolds.get(3), 4)
+  assert.equal(pyFolds.get(7), 8)
+
+  await warmAstForPath('Demo.java')
+  const javaAst = analyzeSourceAstSync('public class Demo {\n  public int add(int a, int b) {\n    return a + b;\n  }\n}', 'Demo.java')
+  assert.equal(javaAst.hasAst, true)
+  assert.equal(new Map(javaAst.foldRanges).get(1), 5)
+  assert.equal(new Map(javaAst.foldRanges).get(2), 4)
 })

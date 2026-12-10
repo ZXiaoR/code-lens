@@ -1,3 +1,5 @@
+import { ModelOutputError, requestOllamaJson } from './ollama-json.mjs'
+import { warmAstForPath } from './ast.mjs'
 import {
   PALETTE,
   applySemanticSections,
@@ -125,18 +127,6 @@ function buildPass2SystemPrompt(relPath, fileOverview, blockInstruction) {
     .join('\n')
 }
 
-function extractJson(raw) {
-  const trimmed = raw.trim()
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  const candidate = fenced ? fenced[1].trim() : trimmed
-  const firstBrace = candidate.indexOf('{')
-  const lastBrace = candidate.lastIndexOf('}')
-  if (firstBrace === -1 || lastBrace === -1) {
-    throw new Error('模型输出中未找到合法 JSON 对象')
-  }
-  return JSON.parse(candidate.slice(firstBrace, lastBrace + 1))
-}
-
 function parseKeyLines(rawKeyLines, blockStart, blockEnd) {
   if (!Array.isArray(rawKeyLines)) return []
   const out = []
@@ -160,62 +150,8 @@ function parseKeyLines(rawKeyLines, blockStart, blockEnd) {
   return out
 }
 
-async function callOllama({
-  baseUrl,
-  model,
-  prompt,
-  userContent,
-  numPredict = 1536,
-  fixedNumCtx,
-  signal,
-}) {
-  const estTokens = Math.ceil((prompt.length + userContent.length) / 2.5)
-  const numCtx =
-    fixedNumCtx ||
-    Math.min(32768, Math.max(8192, Math.ceil((estTokens + numPredict) / 4096) * 4096))
-
-  let res
-  try {
-    res = await fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify({
-        model,
-        stream: false,
-        format: 'json',
-        think: false,
-        keep_alive: '15m',
-        messages: [
-          { role: 'system', content: prompt },
-          { role: 'user', content: userContent },
-        ],
-        options: {
-          temperature: 0.15,
-          num_ctx: numCtx,
-          num_predict: numPredict,
-        },
-      }),
-    })
-  } catch (err) {
-    if (err?.name === 'AbortError') throw err
-    throw new Error(`无法连接本地 Ollama (${baseUrl})，请先在终端运行 ollama serve`)
-  }
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '')
-    throw new Error(formatOllamaHttpError(res.status, errText, model))
-  }
-
-  const data = await res.json()
-  const raw = data?.message?.content || ''
-  return {
-    parsed: extractJson(raw),
-    inputTokens: Number(data?.prompt_eval_count || 0),
-    cachedInputTokens: Number(data?.prompt_eval_cached_count || 0),
-    outputTokens: Number(data?.eval_count || 0),
-    rawLen: raw.length,
-  }
+function callOllama(options) {
+  return requestOllamaJson({ ...options, formatHttpError: formatOllamaHttpError })
 }
 
 export async function analyzeFileWithOllama({
@@ -227,8 +163,9 @@ export async function analyzeFileWithOllama({
   signal,
 }) {
   const startedAt = Date.now()
+  await warmAstForPath(relPath)
   const lines = content.split('\n')
-  const atoms = extractAtomicUnits(lines)
+  const atoms = extractAtomicUnits(lines, relPath)
   let blocks = applySemanticSections(lines, atoms, null)
   const baseUrl = getOllamaBaseUrl()
 
@@ -339,22 +276,30 @@ export async function analyzeFileWithOllama({
         firstCodeUnitId,
       )
       const pass1User = `${atomicCatalog}\n\n请用简体中文输出本文件的 summary、flow${atoms.length > 3 ? ' 与 sections 章节合并方案' : ''} JSON。`
-      const pass1 = await callOllama({
-        baseUrl,
-        model,
-        prompt: pass1Prompt,
-        userContent: pass1User,
-        numPredict: 768,
-        signal,
-      })
-      addUsage(
-        pass1.inputTokens,
-        pass1.cachedInputTokens,
-        pass1.outputTokens,
-        pass1Prompt.length,
-        pass1User.length,
-        pass1.rawLen,
-      )
+      const overviewValid = (value) => typeof value?.summary === 'string' && value.summary.trim().length > 0 && typeof value.flow === 'string'
+      let pass1
+      try {
+        pass1 = await callOllama({
+          baseUrl,
+          model,
+          prompt: pass1Prompt,
+          userContent: pass1User,
+          numPredict: Math.min(8192, Math.max(1536, 512 + atoms.length * 48)),
+          signal,
+          stage: `${relPath}：文件概览与章节划分`,
+          validate: overviewValid,
+          onUsage: addUsage,
+        })
+      } catch (err) {
+        if (!(err instanceof ModelOutputError)) throw err
+        // Keep the AST-derived sections if the large grouping response fails.
+        pass1 = await callOllama({
+          baseUrl, model, signal, userContent: atomicCatalog,
+          prompt: buildPass1Prompt(relPath, prompts?.overview, 0, 1),
+          numPredict: 1536, stage: `${relPath}：文件概览（保留本地章节）`,
+          validate: overviewValid, onUsage: addUsage,
+        })
+      }
 
       if (Array.isArray(pass1.parsed?.sections) && pass1.parsed.sections.length > 0) {
         rebuildBatches(applySemanticSections(lines, atoms, pass1.parsed.sections))
@@ -380,14 +325,15 @@ export async function analyzeFileWithOllama({
         ? blocks.map(formatNumberedBlock).join('\n\n')
         : skeleton
 
-      const batchPayloads = batches.map((batch) => {
+      const buildBatchPayload = (batch) => {
         const idList = batch.map((b) => b.id).join(', ')
         const batchFocus = useFullContext
           ? ''
           : `\n\n--- 本轮精读的区块源码 ---\n${batch.map(formatNumberedBlock).join('\n\n')}`
         const taskSuffix = `\n\n【本轮任务】仅输出区块 id 为 [${idList}] 的 JSON 讲解。必须精炼简体中文，重点写 why / keyLines / pitfalls，不要复述函数名。`
         return { batch, userContent: contextPrefix + batchFocus + taskSuffix }
-      })
+      }
+      const batchPayloads = batches.map(buildBatchPayload)
 
       const maxBatchLen = batchPayloads.reduce((m, p) => Math.max(m, p.userContent.length), 0)
       const pass2EstTokens = Math.ceil((pass2System.length + maxBatchLen) / 2.5)
@@ -399,33 +345,33 @@ export async function analyzeFileWithOllama({
 
       for (let bIdx = 0; bIdx < batchPayloads.length; bIdx++) {
         const { batch, userContent } = batchPayloads[bIdx]
-        const res = await callOllama({
-          baseUrl,
-          model,
-          prompt: pass2System,
-          userContent,
-          numPredict: pass2NumPredict,
-          fixedNumCtx: fixedPass2NumCtx,
-          signal,
-        })
-        addUsage(
-          res.inputTokens,
-          res.cachedInputTokens,
-          res.outputTokens,
-          pass2System.length,
-          userContent.length,
-          res.rawLen,
-        )
+        let res
+        try {
+          res = await callOllama({
+            baseUrl,
+            model,
+            prompt: pass2System,
+            userContent,
+            numPredict: pass2NumPredict,
+            fixedNumCtx: fixedPass2NumCtx,
+            signal,
+            stage: `${relPath}：区块 ${batch.map((b) => b.id).join(', ')}`,
+            onUsage: addUsage,
+            validate: (value) => Array.isArray(value?.blocks) && value.blocks.length === batch.length && batch.every((block) =>
+              value.blocks.some((item) => item?.id === block.id &&
+                typeof item.title === 'string' && typeof item.role === 'string')),
+          })
+        } catch (err) {
+          if (!(err instanceof ModelOutputError) || batch.length === 1) throw err
+          // Retry smaller independent tasks without discarding completed batches.
+          batchPayloads.splice(bIdx, 1, ...batch.map((block) => buildBatchPayload([block])))
+          bIdx--
+          continue
+        }
 
-        const rawItems = Array.isArray(res.parsed?.blocks)
-          ? res.parsed.blocks
-          : Array.isArray(res.parsed?.segments)
-            ? res.parsed.segments
-            : []
-        rawItems.forEach((item, idx) => {
-          const id = Number(item?.id) || batch[idx]?.id
-          if (id) byId.set(id, item)
-        })
+        for (const item of res.parsed.blocks) {
+          byId.set(item.id, item)
+        }
 
         onProgress?.({
           type: 'batch',

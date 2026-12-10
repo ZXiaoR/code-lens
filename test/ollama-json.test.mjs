@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { ModelOutputError, requestOllamaJson } from '../server/ollama-json.mjs'
+import { analyzeFileWithOllama } from '../server/providers.mjs'
+
+const options = {
+  baseUrl: 'http://ollama.test', model: 'test', prompt: '输出 JSON', userContent: '代码',
+  numPredict: 1000, stage: '测试文件：概览',
+  validate: (value) => typeof value.summary === 'string',
+}
+const response = (content, extra = {}) => new Response(JSON.stringify({
+  message: { content }, done_reason: 'stop', prompt_eval_count: 10, eval_count: 20, ...extra,
+}), { headers: { 'Content-Type': 'application/json' } })
+
+test('malformed JSON retries with a larger budget and counts both attempts', async (t) => {
+  const calls = []
+  const usage = []
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    calls.push(JSON.parse(init.body))
+    return response(calls.length === 1 ? '{"summary": ["a" "b"]}' : '{"summary":"恢复"}')
+  })
+  const result = await requestOllamaJson({ ...options, onUsage: (...args) => usage.push(args) })
+  assert.equal(result.parsed.summary, '恢复')
+  assert.deepEqual(calls.map((c) => c.options.num_predict), [1000, 2000])
+  assert.equal(usage.length, 2)
+  assert.match(calls[1].messages[0].content, /上次输出未通过校验/)
+})
+
+test('length termination retries even when the partial result is valid JSON', async (t) => {
+  let count = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    count++
+    return response('{"summary":"摘要"}', { done_reason: count === 1 ? 'length' : 'stop' })
+  })
+  await requestOllamaJson(options)
+  assert.equal(count, 2)
+})
+
+test('invalid shape fails with stage and model after bounded retries', async (t) => {
+  let count = 0
+  t.mock.method(globalThis, 'fetch', async () => { count++; return response('{}') })
+  await assert.rejects(requestOllamaJson(options), (err) => {
+    assert.ok(err instanceof ModelOutputError)
+    assert.match(err.message, /测试文件：概览.*字段结构.*模型 test/)
+    return true
+  })
+  assert.equal(count, 2)
+})
+
+test('HTTP failures and cancellation never retry inference', async (t) => {
+  let count = 0
+  t.mock.method(globalThis, 'fetch', async () => { count++; return new Response('missing model', { status: 404 }) })
+  await assert.rejects(requestOllamaJson(options), /404/)
+  assert.equal(count, 1)
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(requestOllamaJson({ ...options, signal: controller.signal }), { name: 'AbortError' })
+  assert.equal(count, 1)
+})
+
+test('cancellation between malformed output and retry stops immediately', async (t) => {
+  const controller = new AbortController()
+  let count = 0
+  t.mock.method(globalThis, 'fetch', async () => { count++; return response('broken') })
+  await assert.rejects(requestOllamaJson({
+    ...options, signal: controller.signal, onUsage: () => controller.abort(),
+  }), { name: 'AbortError' })
+  assert.equal(count, 1)
+})
+
+test('file analysis falls back to local sections and splits failed batches without losing completed results', async (t) => {
+  const requests = []
+  const events = []
+  let overviewCalls = 0
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const body = JSON.parse(init.body)
+    requests.push(body)
+    const user = body.messages[1].content
+    const ids = user.match(/仅输出区块 id 为 \[([\d, ]+)\]/)?.[1].split(',').map(Number)
+    if (!ids) {
+      overviewCalls++
+      return response(overviewCalls <= 2 ? '{"sections": [' : '{"summary":"文件摘要","flow":"输入 → 处理"}')
+    }
+    // First batch succeeds, the second needs splitting. Completed IDs should
+    // not be requested again while recovering the remaining blocks.
+    if (ids.length > 1 && ids[0] > 3) return response('{"blocks": [')
+    return response(JSON.stringify({ blocks: ids.map((id) => ({
+      id, title: `标题 ${id}`, role: `说明 ${id}`, importance: 'core', category: 'core',
+    })) }))
+  })
+  const content = Array.from({ length: 6 }, (_, i) => [
+    `export function work${i}(items) {`,
+    '  const result = []',
+    '  for (const item of items) {',
+    '    if (item.active) {',
+    '      result.push(item.value * 2)',
+    '    } else {',
+    '      result.push(0)',
+    '    }',
+    '  }',
+    '  return result',
+    '}',
+  ].join('\n')).join('\n\n')
+  const result = await analyzeFileWithOllama({
+    relPath: 'recovery.js', content, model: 'test', onProgress: (event) => events.push(event),
+  })
+  assert.equal(overviewCalls, 3)
+  assert.equal(result.summary, '文件摘要')
+  assert.equal(result.segments.length, 6)
+  assert.ok(result.segments.every((segment) => segment.note.startsWith('说明')))
+  assert.equal(events.filter((event) => event.type === 'batch').length, 4)
+  assert.equal(requests.filter((body) => body.messages[1].content.includes('id 为 [1, 2, 3]')).length, 1)
+  assert.equal(result.usage.total, requests.length * 30)
+  assert.ok(requests[0].options.num_predict > 768)
+})

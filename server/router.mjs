@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { analyzeSourceAstSync, warmAstForPath } from './ast.mjs'
 import {
   generateRepoAtlas,
   readAtlasCache,
@@ -115,10 +116,10 @@ function serveStatic(res, webDistDir, pathname) {
   fs.createReadStream(filePath).pipe(res)
 }
 
-function readAlignedCache(fileHash, cacheProvider, content) {
+function readAlignedCache(fileHash, cacheProvider, content, relPath) {
   const cached = readCache(fileHash, cacheProvider)
   if (!cached || !Array.isArray(cached.segments)) return null
-  if (!isAnnotationAlignedToAtoms(cached.segments, content.split('\n'))) {
+  if (!isAnnotationAlignedToAtoms(cached.segments, content.split('\n'), relPath)) {
     return null
   }
   return cached
@@ -288,9 +289,11 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           return sendJson(res, 413, { error: 'File too large (>512KB) for interactive reader' })
         }
         const content = fs.readFileSync(fullPath, 'utf-8')
+        await warmAstForPath(relPath)
+        const astInfo = analyzeSourceAstSync(content, relPath)
         const fileHash = hashContent(content)
         const cacheProvider = provider + getAnalysisPromptTag(readPromptConfig())
-        const cached = readAlignedCache(fileHash, cacheProvider, content)
+        const cached = readAlignedCache(fileHash, cacheProvider, content, relPath)
         if (cached) recordCachedPath(rootDir, relPath, cacheProvider, fileHash)
         return sendJson(res, 200, {
           path: relPath,
@@ -299,6 +302,8 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           hash: fileHash,
           cached: Boolean(cached),
           annotation: cached,
+          foldRanges: astInfo.foldRanges,
+          outline: astInfo.outline,
         })
       }
 
@@ -316,12 +321,13 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           return sendJson(res, 413, { error: 'File too large (>512KB) for interactive reader' })
         }
         const content = fs.readFileSync(fullPath, 'utf-8')
+        await warmAstForPath(relPath)
         const fileHash = hashContent(content)
         const promptCfg = readPromptConfig()
         const cacheProvider = provider + getAnalysisPromptTag(promptCfg)
 
         if (!force) {
-          const cached = readAlignedCache(fileHash, cacheProvider, content)
+          const cached = readAlignedCache(fileHash, cacheProvider, content, relPath)
           if (cached) return sendJson(res, 200, { cached: true, annotation: cached })
         }
 
@@ -365,6 +371,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           return sendJson(res, 413, { error: 'File too large (>512KB) for interactive reader' })
         }
         const content = fs.readFileSync(fullPath, 'utf-8')
+        await warmAstForPath(relPath)
         const fileHash = hashContent(content)
 
         res.writeHead(200, {
@@ -384,7 +391,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const cacheProvider = provider + getAnalysisPromptTag(promptCfg)
 
         if (!force) {
-          const cached = readAlignedCache(fileHash, cacheProvider, content)
+          const cached = readAlignedCache(fileHash, cacheProvider, content, relPath)
           if (cached) {
             sendEvent({ type: 'done', cached: true, annotation: cached })
             return res.end()

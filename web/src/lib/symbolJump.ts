@@ -121,29 +121,42 @@ function parseRustUseTree(prefix: string, body: string, out: Map<string, Importe
   out.set(localName, { spec: fullSpec, exportedName })
 }
 
-export function extractFileSymbols(content: string): FileSymbolIndex {
+export function extractFileSymbols(
+  content: string,
+  astOutline?: OutlineSymbol[],
+): FileSymbolIndex {
   const lines = content.split('\n')
   const localDefs = new Map<string, number>()
-  const outline: OutlineSymbol[] = []
+  const outline: OutlineSymbol[] = astOutline && astOutline.length > 0 ? [...astOutline] : []
   const importedDefs = new Map<string, ImportedSymbolRef>()
   const goPackages = new Map<string, string>()
   const goImportLines = new Set<number>()
 
-  // 1. Scan local definitions & method outline
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    for (const re of LOCAL_DECL_PATTERNS) {
-      const m = line.match(re)
-      if (m && m[1] && m[1].length >= 2 && !localDefs.has(m[1])) {
-        localDefs.set(m[1], i + 1)
-        break
+  if (outline.length > 0) {
+    for (const item of outline) {
+      // Only register top-level declarations (or unique method names >= 4 chars) for in-file click-to-def
+      const rawLine = lines[item.line - 1] || ''
+      if ((!/^\s/.test(rawLine) || item.name.length >= 4) && !localDefs.has(item.name)) {
+        localDefs.set(item.name, item.line)
       }
     }
-    for (const { re, kind } of OUTLINE_PATTERNS) {
-      const m = line.match(re)
-      if (m && m[1] && m[1].length >= 2 && !CONTROL_WORDS.has(m[1])) {
-        outline.push({ name: m[1], line: i + 1, kind })
-        break
+  } else {
+    // Fallback regex scan only when backend AST outline is unavailable
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      for (const re of LOCAL_DECL_PATTERNS) {
+        const m = line.match(re)
+        if (m && m[1] && m[1].length >= 2 && !localDefs.has(m[1])) {
+          localDefs.set(m[1], i + 1)
+          break
+        }
+      }
+      for (const { re, kind } of OUTLINE_PATTERNS) {
+        const m = line.match(re)
+        if (m && m[1] && m[1].length >= 2 && !CONTROL_WORDS.has(m[1])) {
+          outline.push({ name: m[1], line: i + 1, kind })
+          break
+        }
       }
     }
   }

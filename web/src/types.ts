@@ -58,6 +58,12 @@ export interface FileAnnotation {
   segments: CodeSegment[]
 }
 
+export interface FileOutlineSymbol {
+  name: string
+  line: number
+  kind: 'fn' | 'class' | 'type'
+}
+
 export interface FileResponse {
   path: string
   content: string
@@ -65,6 +71,8 @@ export interface FileResponse {
   hash: string
   cached: boolean
   annotation: FileAnnotation | null
+  foldRanges?: [number, number][]
+  outline?: FileOutlineSymbol[]
 }
 
 export interface RecentRepoItem {

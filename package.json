@@ -12,5 +12,9 @@
     "dev:web": "npm --prefix web run dev",
     "build": "npm --prefix web run build",
     "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.20.8"
   }
 }
