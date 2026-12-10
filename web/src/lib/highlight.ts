@@ -100,3 +100,33 @@ export function highlightCodeLine(raw: string, language: string | null): string 
 
   return html
 }
+
+const LANG_ALIASES: Record<string, string> = {
+  ts: 'typescript',
+  tsx: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  mjs: 'javascript',
+  sh: 'bash',
+  shell: 'bash',
+  zsh: 'bash',
+  yml: 'yaml',
+  py: 'python',
+  rs: 'rust',
+  golang: 'go',
+  html: 'xml',
+  md: 'markdown',
+}
+
+export function highlightCodeBlock(code: string, langHint?: string): string {
+  const clean = (langHint || '').trim().toLowerCase().split(/\s+/)[0] || ''
+  const lang = LANG_ALIASES[clean] || clean
+  if (lang && hljs.getLanguage(lang)) {
+    try {
+      return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value
+    } catch {
+      // fall through
+    }
+  }
+  return escapeHtml(code)
+}

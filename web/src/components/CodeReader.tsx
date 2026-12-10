@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { askAboutBlock } from '../api/client'
 import { detectLanguage, highlightCodeLine } from '../lib/highlight'
 import { computeFileIndentGuides } from '../lib/indentGuides'
+import { isMarkdownPath, renderMarkdownHtml } from '../lib/markdown'
 import { extractFileSymbols, linkifySymbolsInHtml } from '../lib/symbolJump'
 import type { CodeSegment, FileAnnotation, FileResponse } from '../types'
 import { SegmentBlock, type QaItem } from './SegmentBlock'
@@ -59,6 +60,7 @@ export function CodeReader({
   const [askInput, setAskInput] = useState('')
   const [askingKey, setAskingKey] = useState<string | null>(null)
   const [qaBySeg, setQaBySeg] = useState<Record<string, QaItem[]>>({})
+  const [mdMode, setMdMode] = useState<'preview' | 'source'>('preview')
 
   const startResize = (e: MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
@@ -164,6 +166,40 @@ export function CodeReader({
     }
   }
 
+  const isMarkdown = useMemo(() => (file ? isMarkdownPath(file.path) : false), [file?.path])
+  const renderedMarkdown = useMemo(() => {
+    if (!file || !isMarkdown || mdMode !== 'preview') return ''
+    return renderMarkdownHtml(file.content)
+  }, [file, isMarkdown, mdMode])
+
+  const handleMarkdownClick = (e: MouseEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement
+    const anchor = target.closest('a') as HTMLAnchorElement | null
+    if (!anchor) return
+    const href = (anchor.getAttribute('href') || '').trim()
+    if (!href) return
+
+    e.preventDefault()
+    if (/^(?:https?:|mailto:)/i.test(href)) {
+      window.open(href, '_blank', 'noopener,noreferrer')
+      return
+    }
+    if (href.startsWith('#')) {
+      const id = decodeURIComponent(href.slice(1))
+      const el = readerRef.current?.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      return
+    }
+    // Relative repo file link
+    const cleanPath = href.split('#')[0].split('?')[0].trim()
+    if (!cleanPath) return
+    const spec =
+      cleanPath.startsWith('.') || cleanPath.startsWith('@/') || cleanPath.startsWith('~/')
+        ? cleanPath
+        : `./${cleanPath}`
+    onClickImport(spec)
+  }
+
   useEffect(() => {
     if (readerRef.current) readerRef.current.scrollTop = 0
     setFoldedBlocks(new Set())
@@ -171,7 +207,14 @@ export function CodeReader({
     setOpenAskKey(null)
     setAskInput('')
     setQaBySeg({})
+    setMdMode('preview')
   }, [file?.path])
+
+  useEffect(() => {
+    if (isMarkdown && statusKind === 'loading') {
+      setMdMode('source')
+    }
+  }, [isMarkdown, statusKind])
 
   useEffect(() => {
     if (!jumpTarget || !symbolIndex) return
@@ -352,7 +395,26 @@ export function CodeReader({
                 </button>
               )}
             </span>
-            {ann && ann.segments.length > 0 && (
+            {isMarkdown && (
+              <div className="reader-tools">
+                <button
+                  type="button"
+                  className={`tool-btn ${mdMode === 'preview' ? 'is-active' : ''}`}
+                  onClick={() => setMdMode('preview')}
+                >
+                  <span>预览</span>
+                </button>
+                <span className="tool-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className={`tool-btn ${mdMode === 'source' ? 'is-active' : ''}`}
+                  onClick={() => setMdMode('source')}
+                >
+                  <span>源码</span>
+                </button>
+              </div>
+            )}
+            {(!isMarkdown || mdMode === 'source') && ann && ann.segments.length > 0 && (
               <div className="reader-tools">
                 <button
                   type="button"
@@ -396,7 +458,13 @@ export function CodeReader({
           </div>
         </div>
 
-        {ann && ann.segments.length > 0 ? (
+        {isMarkdown && mdMode === 'preview' ? (
+          <article
+            className="md-body"
+            onClick={handleMarkdownClick}
+            dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
+          />
+        ) : ann && ann.segments.length > 0 ? (
           ann.segments.map((seg) => {
             const segKey = `${seg.startLine}-${seg.endLine}`
             return (

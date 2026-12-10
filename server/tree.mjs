@@ -194,8 +194,8 @@ export function resolveImportTarget(rootDir, fromRelPath, spec) {
     return null
   }
 
-  const exts = ['', '.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.json', '.py', '.go', '.rs']
-  const indexExts = ['index.ts', 'index.tsx', 'index.js', 'index.jsx', 'index.mjs', '__init__.py', 'mod.rs']
+  const exts = ['', '.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.json', '.py', '.go', '.rs', '.md', '.mdx']
+  const indexExts = ['index.ts', 'index.tsx', 'index.js', 'index.jsx', 'index.mjs', '__init__.py', 'mod.rs', 'README.md']
 
   for (const base of bases) {
     const candidates = []
