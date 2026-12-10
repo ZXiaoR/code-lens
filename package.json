@@ -1,0 +1,16 @@
+{
+  "name": "code-lens",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "Local CLI + React Web source code reader with on-demand AI marginalia powered by local Ollama",
+  "type": "module",
+  "bin": {
+    "code-lens": "./bin/code-lens.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/code-lens.mjs",
+    "dev:web": "npm --prefix web run dev",
+    "build": "npm --prefix web run build",
+    "test": "node --test test/*.test.mjs"
+  }
+}

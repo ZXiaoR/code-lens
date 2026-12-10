@@ -1,0 +1,123 @@
+/* ── Main Split Workspace ───────────────────────────────────── */
+.layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+}
+
+.sidebar {
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.search-box {
+  padding: 0.7rem 0.65rem;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.search-box input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-sans); font-size: 0.86rem;
+  padding: 0.44rem 0.68rem; border: 1px solid var(--border); border-radius: 7px;
+  background: #f8fafc; color: var(--ink); outline: none;
+}
+.search-box input:focus { border-color: var(--brand); background: #ffffff; }
+
+.tree-collapse-btn {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.tree-collapse-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: var(--border);
+  color: var(--ink);
+}
+.tree-collapse-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.tree { flex: 1; overflow-y: auto; padding: 0.5rem; font-size: 0.86rem; }
+
+.tree-dir-btn, .tree-file-btn {
+  width: 100%; text-align: left;
+  background: transparent; border: none; border-radius: 6px;
+  padding: 0.38rem 0.48rem;
+  display: flex; align-items: center; gap: 0.38rem;
+  cursor: pointer; color: var(--ink-2);
+  font-family: var(--font-sans); font-size: 0.85rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background 0.12s, color 0.12s;
+}
+
+.tree-dir-btn:hover, .tree-file-btn:hover { background: #f1f5f9; color: var(--ink); }
+.tree-file-btn.active { background: var(--brand-bg); color: var(--brand); font-weight: 600; }
+
+.tree-dir-name, .tree-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tree-chevron {
+  color: #94a3b8;
+  flex-shrink: 0;
+  transition: transform 0.15s ease, color 0.12s;
+}
+.tree-dir-btn:hover .tree-chevron { color: var(--ink-2); }
+.tree-dir-btn.is-open .tree-chevron { transform: rotate(90deg); color: var(--ink-2); }
+
+.tree-folder-icon {
+  color: #64748b;
+  flex-shrink: 0;
+}
+.tree-dir-btn.is-open .tree-folder-icon { color: var(--brand); }
+
+.tree-file-icon {
+  flex-shrink: 0;
+  margin-left: 1.05rem;
+}
+.tree-file-btn.is-config .tree-file-name {
+  color: #64748b;
+}
+.tree-file-btn.is-config:hover .tree-file-name {
+  color: var(--ink);
+}
+.tree-file-btn.active .tree-file-name {
+  color: var(--brand);
+}
+
+.cached-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #10b981; flex-shrink: 0;
+}
+.analyzing-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--brand); flex-shrink: 0;
+  animation: cl-pulse 1.1s ease-in-out infinite;
+}
+
+.tree-children {
+  margin-left: 0.82rem;
+  padding-left: 0.42rem;
+  border-left: 1px solid rgba(15, 23, 42, 0.08);
+}
