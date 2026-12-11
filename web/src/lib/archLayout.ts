@@ -1,26 +1,9 @@
-export interface DiagramNodeInput {
-  id: string
-  label: string
-  sublabel?: string
-  focal?: boolean
-}
+import type { RepoDiagram } from '../../../shared/api.js'
 
-export interface DiagramLayerInput {
-  name: string
-  nodes: DiagramNodeInput[]
-}
-
-export interface DiagramEdgeInput {
-  from: string
-  to: string
-  label?: string
-  dashed?: boolean
-}
-
-export interface DiagramInput {
-  layers: DiagramLayerInput[]
-  edges: DiagramEdgeInput[]
-}
+export type DiagramInput = RepoDiagram
+export type DiagramLayerInput = RepoDiagram['layers'][number]
+export type DiagramNodeInput = DiagramLayerInput['nodes'][number]
+export type DiagramEdgeInput = RepoDiagram['edges'][number]
 
 export interface LayoutZone {
   name: string

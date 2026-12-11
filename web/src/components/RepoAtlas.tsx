@@ -10,6 +10,7 @@ interface RepoAtlasProps {
   canUseModel: boolean
   generating: boolean
   error: string
+  onCancel: () => void
   onGenerate: (force: boolean) => void
   onSelectFile: (relPath: string) => void
 }
@@ -21,6 +22,7 @@ export function RepoAtlas({
   generating,
   error,
   onGenerate,
+  onCancel,
   onSelectFile,
 }: RepoAtlasProps) {
   if (!data) {
@@ -56,6 +58,9 @@ export function RepoAtlas({
             </div>
           </div>
           <div className="atlas-head-right">
+            {generating && (
+              <button type="button" className="btn-run" onClick={onCancel}>停止生成</button>
+            )}
             {atlas ? (
               <>
                 <span className="status-pill cached">

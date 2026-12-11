@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ModelOutputError, requestOllamaJson } from '../server/ollama-json.mjs'
-import { analyzeFileWithOllama } from '../server/providers.mjs'
+import { ModelOutputError, requestOllamaJson } from '../server/llm/ollama-json.ts'
+import { analyzeFileWithOllama } from '../server/analysis/file-pipeline.ts'
 
 const options = {
   baseUrl: 'http://ollama.test', model: 'test', prompt: '输出 JSON', userContent: '代码',
@@ -50,7 +50,7 @@ test('invalid shape fails with stage and model after bounded retries', async (t)
 test('HTTP failures and cancellation never retry inference', async (t) => {
   let count = 0
   t.mock.method(globalThis, 'fetch', async () => { count++; return new Response('missing model', { status: 404 }) })
-  await assert.rejects(requestOllamaJson(options), /404/)
+  await assert.rejects(requestOllamaJson(options), /ollama pull test/)
   assert.equal(count, 1)
   const controller = new AbortController()
   controller.abort()

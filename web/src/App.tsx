@@ -74,7 +74,19 @@ export function App() {
   currentPathRef.current = currentFile?.path ?? null
   const providerRef = useRef(provider)
   providerRef.current = provider
+  const atlasControllerRef = useRef<AbortController | null>(null)
   const jobControllersRef = useRef<Map<string, AbortController>>(new Map())
+
+  const cancelAtlas = useCallback(() => {
+    atlasControllerRef.current?.abort()
+    atlasControllerRef.current = null
+    setAtlasGenerating(false)
+  }, [])
+
+  useEffect(() => () => {
+    atlasControllerRef.current?.abort()
+    jobControllersRef.current.forEach((controller) => controller.abort())
+  }, [])
 
   const loadTree = useCallback(async (model: string) => {
     const res = await fetchTree(model)
@@ -93,18 +105,25 @@ export function App() {
 
   const handleGenerateAtlas = useCallback(
     async (force: boolean) => {
+      if (atlasControllerRef.current) return
+      const controller = new AbortController()
+      atlasControllerRef.current = controller
       setAtlasGenerating(true)
       setAtlasError('')
       try {
-        const res = await generateAtlas(providerRef.current, force)
+        const res = await generateAtlas(providerRef.current, force, controller.signal)
+        if (controller.signal.aborted) return
         setAtlasData(res)
         if (!res.cached && res.atlas?.usage?.total) {
           setSessionTokens((n) => n + (res.atlas?.usage?.total || 0))
         }
       } catch (err) {
-        setAtlasError(err instanceof Error ? err.message : String(err))
+        if (!controller.signal.aborted) setAtlasError(err instanceof Error ? err.message : String(err))
       } finally {
-        setAtlasGenerating(false)
+        if (atlasControllerRef.current === controller) {
+          atlasControllerRef.current = null
+          setAtlasGenerating(false)
+        }
       }
     },
     [],
@@ -198,12 +217,7 @@ export function App() {
               }
             }
             if (evt.type === 'init') {
-              const initAnn: FileAnnotation = evt.annotation || {
-                summary: '',
-                flow: '',
-                provider: model,
-                segments: evt.segments,
-              }
+              const initAnn = evt.annotation
               setRunningJobs((prev) => ({
                 ...prev,
                 [key]: {
@@ -288,7 +302,7 @@ export function App() {
           },
         })
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError') return
+        if (ac.signal.aborted || (err as Error)?.name === 'AbortError') return
         if (currentPathRef.current === targetPath) {
           setErrorStatus({
             path: targetPath,
@@ -366,6 +380,10 @@ export function App() {
   const handleSwitchRepo = useCallback(
     async (targetPath: string) => {
       const res = await switchRepo(targetPath)
+      cancelAtlas()
+      jobControllersRef.current.forEach((controller) => controller.abort())
+      jobControllersRef.current.clear()
+      setRunningJobs({})
       setRootDir(res.rootDir)
       setRepoName(res.repoName)
       setRecentRepos(res.recentRepos || [])
@@ -377,18 +395,19 @@ export function App() {
       setAtlasData(null)
       await Promise.all([loadTree(providerRef.current), loadAtlas(providerRef.current)])
     },
-    [loadTree, loadAtlas],
+    [loadTree, loadAtlas, cancelAtlas],
   )
 
   const handleChangeProvider = useCallback(
     async (nextModel: string) => {
+      cancelAtlas()
       setProvider(nextModel)
       await Promise.all([loadTree(nextModel), loadAtlas(nextModel)])
       if (currentPathRef.current) {
         void openFile(currentPathRef.current, { recordHistory: false, model: nextModel })
       }
     },
-    [loadTree, loadAtlas, openFile],
+    [loadTree, loadAtlas, openFile, cancelAtlas],
   )
 
   const handleGoBack = useCallback(() => {
@@ -512,6 +531,7 @@ export function App() {
             canUseModel={ollamaStatus === 'ready'}
             generating={atlasGenerating}
             error={atlasError}
+            onCancel={cancelAtlas}
             onGenerate={(force) => void handleGenerateAtlas(force)}
             onSelectFile={(p) => void openFile(p)}
           />

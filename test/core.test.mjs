@@ -3,21 +3,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { analyzeSourceAstSync, warmAstForPath } from '../server/ast.mjs'
-import { hashContent, readCache, writeCache } from '../server/cache.mjs'
-import {
-  applySemanticSections,
-  chunkSourceIntoBlocks,
-  createAsyncQueue,
-  extractAtomicUnits,
-  formatOllamaHttpError,
-  isAnnotationAlignedToAtoms,
-} from '../server/providers.mjs'
+import { analyzeSourceAstSync, warmAstForPath } from '../server/code/ast.ts'
+import { hashContent, readCache, writeCache } from '../server/storage/cache.ts'
+import { applySemanticSections, chunkSourceIntoBlocks, extractAtomicUnits, isAnnotationAlignedToAtoms } from '../server/code/chunker.ts'
+import { createAsyncQueue } from '../server/llm/queue.ts'
+import { formatOllamaHttpError } from '../server/llm/ollama-client.ts'
 import {
   resolveImportTarget,
   resolveSafePath,
   resolveSymbolTarget,
-} from '../server/tree.mjs'
+} from '../server/code/tree.ts'
 
 test('chunkSourceIntoBlocks handles multiline block comments and template literals with unbalanced braces', () => {
   const src = [

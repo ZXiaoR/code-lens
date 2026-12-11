@@ -7,12 +7,12 @@ import test from 'node:test'
 test('disconnect cancels upstream generation, removes queued work, and releases the file queue', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-cancel-'))
   try {
-    execFileSync(process.execPath, ['--input-type=module', '-e', `
+    execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
       import assert from 'node:assert/strict'
       import fs from 'node:fs'
       import path from 'node:path'
       import http from 'node:http'
-      import { createRequestHandler } from ${JSON.stringify(new URL('../server/router.mjs', import.meta.url).href)}
+      import { createRequestHandler } from ${JSON.stringify(new URL('../server/http/router.ts', import.meta.url).href)}
       const root = path.join(process.env.HOME, 'repo')
       fs.mkdirSync(root)
       fs.writeFileSync(path.join(root, 'main.ts'), 'export function calculate(x: number) { return x * 2 }\\n')

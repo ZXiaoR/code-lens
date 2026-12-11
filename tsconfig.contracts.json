@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.server.json",
+  "compilerOptions": { "noEmit": true },
+  "include": ["test/contracts/**/*.ts"],
+  "exclude": ["node_modules", "web/node_modules", "dist"]
+}

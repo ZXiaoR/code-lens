@@ -3,11 +3,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { chunkSourceIntoBlocks } from '../server/chunker.mjs'
+import { chunkSourceIntoBlocks } from '../server/code/chunker.ts'
 import { ANALYSIS_PROFILE, ContextBudgetError, buildSourceContext, estimateTokens,
-  packEvidence, planAnalysisBatches, prepareAnalysisContext } from '../server/analysis-context.mjs'
-import { requestOllamaJson } from '../server/ollama-json.mjs'
-import { validBlocks } from '../server/analysis-schema.mjs'
+  packEvidence, planAnalysisBatches, prepareAnalysisContext } from '../server/analysis/context.ts'
+import { requestOllamaJson } from '../server/llm/ollama-json.ts'
+import { validBlocks } from '../server/analysis/schema.ts'
 
 async function prepare(content, relPath = 'fixture.ts', rootDir) {
   const blocks = chunkSourceIntoBlocks(content.split('\n'), relPath)

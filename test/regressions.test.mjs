@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { scanRepoStatic } from '../server/atlas.mjs'
+import { scanRepoStatic } from '../server/code/repo-scan.ts'
 
 test('atlas cache invalidates on source edits, README changes, and file additions/removals', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-atlas-'))
@@ -55,13 +55,13 @@ test('usage counts all history, limits only details, and uses local midnight', (
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-usage-'))
   try {
     // Isolate module-level cache paths and timezone from the real user's data.
-    execFileSync(process.execPath, ['--input-type=module', '-e', `
+    execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
       import assert from 'node:assert/strict'
       import fs from 'node:fs'
       import path from 'node:path'
       import http from 'node:http'
-      import { readUsageSummary } from ${JSON.stringify(new URL('../server/cache.mjs', import.meta.url).href)}
-      import { createRequestHandler } from ${JSON.stringify(new URL('../server/router.mjs', import.meta.url).href)}
+      import { readUsageSummary } from ${JSON.stringify(new URL('../server/storage/cache.ts', import.meta.url).href)}
+      import { createRequestHandler } from ${JSON.stringify(new URL('../server/http/router.ts', import.meta.url).href)}
 
       const now = new Date('2026-12-10T01:00:00+08:00')
       const empty = await readUsageSummary({ now })

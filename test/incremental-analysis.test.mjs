@@ -4,9 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { analyzeFileWithOllama } from '../server/providers.mjs'
-import { buildQuickGuideContext, estimateTokens } from '../server/analysis-context.mjs'
-import { buildFileSkeleton, chunkSourceIntoBlocks } from '../server/chunker.mjs'
+import { analyzeFileWithOllama } from '../server/analysis/file-pipeline.ts'
+import { buildQuickGuideContext, estimateTokens } from '../server/analysis/context.ts'
+import { buildFileSkeleton, chunkSourceIntoBlocks } from '../server/code/chunker.ts'
 
 const source = Array.from({ length: 14 }, (_, i) => `export function work${i}(x: number) {\n if (x < 0) return 0\n return x + ${i}\n}`).join('\n\n')
 const response = (parsed) => new Response(JSON.stringify({ message: { content: JSON.stringify(parsed) },
@@ -104,12 +104,12 @@ test('quick guide includes complete sample implementations and stays bounded for
 test('HTTP defaults to guide, persists partial sections, and resumes after server restart', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-resume-'))
   try {
-    execFileSync(process.execPath, ['--input-type=module', '-e', `
+    execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
       import assert from 'node:assert/strict'
       import fs from 'node:fs'
       import path from 'node:path'
       import http from 'node:http'
-      import { createRequestHandler } from ${JSON.stringify(new URL('../server/router.mjs', import.meta.url).href)}
+      import { createRequestHandler } from ${JSON.stringify(new URL('../server/http/router.ts', import.meta.url).href)}
       const root = path.join(process.env.HOME, 'repo'); fs.mkdirSync(root)
       fs.writeFileSync(path.join(root, 'main.ts'), ${JSON.stringify(source)})
       const originalFetch = globalThis.fetch

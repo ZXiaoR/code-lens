@@ -1,21 +1,30 @@
 import type {
+  ApiError,
   AtlasResponse,
   BrowseDirsResponse,
-  CodeSegment,
-  FileAnnotation,
+  AnalysisMode,
+  AnalyzeStreamEvent,
+  AnalyzeFileRequest,
+  AnalyzeFileResponse,
+  AskBlockRequest,
+  AskBlockResponse,
+  GenerateAtlasRequest,
+  SwitchRepoRequest,
+  SwitchRepoResponse,
+  ResolveImportResponse,
   FileResponse,
   MetaResponse,
   PromptConfig,
   PromptsResponse,
-  RecentRepoItem,
   TreeResponse,
   UsageResponse,
-} from '../types'
+} from '../../../shared/api.js'
+export type { AnalysisMode, AnalyzeStreamEvent, AskBlockRequest as AskBlockParams } from '../../../shared/api.js'
 
 async function jsonOrThrow<T>(res: Response): Promise<T> {
   const data = await res.json()
   if (!res.ok) {
-    throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`)
+    throw new Error((data as Partial<ApiError>)?.error || `HTTP ${res.status}`)
   }
   return data as T
 }
@@ -29,16 +38,12 @@ export async function browseDirs(dir?: string): Promise<BrowseDirsResponse> {
   return jsonOrThrow(await fetch(`/api/browse-dirs${qs}`))
 }
 
-export async function switchRepo(targetPath: string): Promise<{
-  rootDir: string
-  repoName: string
-  recentRepos: RecentRepoItem[]
-}> {
+export async function switchRepo(targetPath: string): Promise<SwitchRepoResponse> {
   return jsonOrThrow(
     await fetch('/api/switch-repo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: targetPath }),
+      body: JSON.stringify({ path: targetPath } satisfies SwitchRepoRequest),
     }),
   )
 }
@@ -59,33 +64,15 @@ export async function analyzeFile(
   relPath: string,
   provider: string,
   force = false,
-): Promise<{ cached: boolean; annotation: FileAnnotation }> {
+): Promise<AnalyzeFileResponse> {
   return jsonOrThrow(
     await fetch('/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: relPath, provider, force }),
+      body: JSON.stringify({ path: relPath, provider, force } satisfies AnalyzeFileRequest),
     }),
   )
 }
-
-export type AnalysisMode = 'overview' | 'section' | 'full'
-
-export type AnalyzeStreamEvent =
-  | { type: 'init'; segments: CodeSegment[]; totalBatches: number; skippedCount?: number; annotation?: FileAnnotation; mode?: AnalysisMode }
-  | { type: 'queued'; position: number }
-  | { type: 'summarizing'; kind?: 'quick' | 'full' }
-  | {
-      type: 'overview'
-      summary: string
-      flow: string
-      segments?: CodeSegment[]
-      totalBatches?: number
-      annotation?: FileAnnotation
-    }
-  | { type: 'batch'; batchIndex: number; totalBatches: number; segments: CodeSegment[]; annotation?: FileAnnotation }
-  | { type: 'done'; cached: boolean; annotation: FileAnnotation }
-  | { type: 'error'; error: string }
 
 export async function analyzeFileStream(
   relPath: string,
@@ -97,38 +84,46 @@ export async function analyzeFileStream(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: opts.signal,
-    body: JSON.stringify({ path: relPath, provider, force, mode: opts.mode || 'overview', targetStartLine: opts.targetStartLine }),
+    body: JSON.stringify({ path: relPath, provider, force, mode: opts.mode || 'overview', targetStartLine: opts.targetStartLine } satisfies AnalyzeFileRequest),
   })
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))
-    throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`)
+    throw new Error((data as Partial<ApiError>)?.error || `HTTP ${res.status}`)
   }
   const reader = res.body?.getReader()
   if (!reader) throw new Error('浏览器不支持流式响应')
 
   const decoder = new TextDecoder()
   let buffer = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let sepIdx = buffer.indexOf('\n\n')
-    while (sepIdx !== -1) {
-      const frame = buffer.slice(0, sepIdx)
-      buffer = buffer.slice(sepIdx + 2)
-      for (const line of frame.split('\n')) {
-        if (line.startsWith('data: ')) {
-          const raw = line.slice(6).trim()
-          if (!raw) continue
-          const evt = JSON.parse(raw) as AnalyzeStreamEvent
-          if (evt.type === 'error') {
-            throw new Error(evt.error || '分析失败')
+  let completed = false
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let sepIdx = buffer.indexOf('\n\n')
+      while (sepIdx !== -1) {
+        const frame = buffer.slice(0, sepIdx)
+        buffer = buffer.slice(sepIdx + 2)
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('data: ')) {
+            const raw = line.slice(6).trim()
+            if (!raw) continue
+            const evt = JSON.parse(raw) as AnalyzeStreamEvent
+            if (evt.type === 'error') {
+              throw new Error(evt.error || '分析失败')
+            }
+            if (evt.type === 'done') completed = true
+            opts.onEvent(evt)
           }
-          opts.onEvent(evt)
         }
+        sepIdx = buffer.indexOf('\n\n')
       }
-      sepIdx = buffer.indexOf('\n\n')
     }
+    if (!completed) throw new Error('分析连接已中断，可重新发起以继续已保存的进度')
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }
 
@@ -137,7 +132,7 @@ export async function resolveImport(from: string, spec: string): Promise<string 
     `/api/resolve-import?from=${encodeURIComponent(from)}&spec=${encodeURIComponent(spec)}`,
   )
   if (!res.ok) return null
-  const data = (await res.json()) as { path?: string }
+  const data = (await res.json()) as ResolveImportResponse
   return data.path ?? null
 }
 
@@ -145,12 +140,12 @@ export async function resolveSymbol(
   from: string,
   spec: string,
   symbol: string,
-): Promise<{ path: string; symbol: string } | null> {
+): Promise<Required<ResolveImportResponse> | null> {
   const res = await fetch(
     `/api/resolve-import?from=${encodeURIComponent(from)}&spec=${encodeURIComponent(spec)}&symbol=${encodeURIComponent(symbol)}`,
   )
   if (!res.ok) return null
-  const data = (await res.json()) as { path?: string; symbol?: string }
+  const data = (await res.json()) as ResolveImportResponse
   if (!data.path) return null
   return { path: data.path, symbol: data.symbol || symbol }
 }
@@ -177,37 +172,24 @@ export async function fetchAtlas(provider: string): Promise<AtlasResponse> {
   return jsonOrThrow(await fetch(`/api/atlas?provider=${encodeURIComponent(provider)}`))
 }
 
-export async function generateAtlas(provider: string, force = false): Promise<AtlasResponse> {
+export async function generateAtlas(provider: string, force = false, signal?: AbortSignal): Promise<AtlasResponse> {
   return jsonOrThrow(
     await fetch('/api/atlas', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, force }),
+      body: JSON.stringify({ provider, force } satisfies GenerateAtlasRequest),
+      signal,
     }),
   )
 }
 
-export interface AskBlockParams {
-  path: string
-  startLine: number
-  endLine: number
-  blockTitle: string
-  fileSummary: string
-  fileFlow: string
-  question: string
-  provider: string
-}
-
-export async function askAboutBlock(params: AskBlockParams): Promise<{
-  answer: string
-  elapsedMs: number
-  usage?: { input: number; output: number; total: number; estimated: boolean }
-}> {
+export async function askAboutBlock(params: AskBlockRequest, signal?: AbortSignal): Promise<AskBlockResponse> {
   return jsonOrThrow(
     await fetch('/api/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
+      signal,
     }),
   )
 }

@@ -4,17 +4,36 @@
   "license": "MIT",
   "description": "Local CLI + React Web source code reader with on-demand AI marginalia powered by local Ollama",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "bin": {
     "code-lens": "./bin/code-lens.mjs"
   },
   "scripts": {
     "start": "node ./bin/code-lens.mjs",
+    "dev": "node ./bin/code-lens.mjs dev",
+    "dev:server": "tsx watch --clear-screen=false ./cli/main.ts --dev-server",
     "dev:web": "npm --prefix web run dev",
-    "build": "npm --prefix web run build",
-    "test": "node --test test/*.test.mjs"
+    "check": "npm run check:architecture && npm --prefix web run check && npm test",
+    "build": "npm run build:server && npm run build:web",
+    "test": "npm run build:server && npm run check:contracts && node --import tsx --test test/*.test.mjs",
+    "build:server": "npm run clean:server && tsc -p tsconfig.server.json",
+    "build:web": "npm --prefix web run build",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && npm --prefix web run check && npm run check:contracts",
+    "check:contracts": "tsc -p tsconfig.contracts.json",
+    "check:architecture": "node tools/check-architecture.mjs",
+    "clean:server": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "dependencies": {
     "tree-sitter-wasms": "^0.1.13",
     "web-tree-sitter": "^0.20.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "concurrently": "^10.1.0",
+    "jsdom": "^26.1.0",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }

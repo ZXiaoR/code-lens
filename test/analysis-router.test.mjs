@@ -13,7 +13,7 @@ test('streaming API summarizes last, reuses cache, and invalidates changes in im
       import fs from 'node:fs'
       import path from 'node:path'
       import http from 'node:http'
-      import { createRequestHandler } from ${JSON.stringify(new URL('../server/router.mjs', import.meta.url).href)}
+      import { createRequestHandler } from ${JSON.stringify(new URL('../server/http/router.ts', import.meta.url).href)}
       const root = path.join(process.env.HOME, 'repo')
       fs.mkdirSync(root)
       fs.writeFileSync(path.join(root, 'main.ts'), "import { adjust } from './barrel.js'\\nexport function calculate(x: number) { return adjust(x) }\\n")
@@ -64,7 +64,7 @@ test('streaming API summarizes last, reuses cache, and invalidates changes in im
         assert.ok(changed.at(-1).annotation.dependencyFiles.some(file => file.path === 'impl2.ts'))
       } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }
     `
-    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
       env: { ...process.env, HOME: home }, stdio: 'pipe', timeout: 30000,
     })
   } finally { fs.rmSync(home, { recursive: true, force: true }) }

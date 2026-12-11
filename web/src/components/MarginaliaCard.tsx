@@ -40,6 +40,7 @@ interface MarginaliaCardProps {
   onClickKeyLine: (start: number, end: number) => void
   onOpenAsk: (segKey: string) => void
   onAskInputChange: (val: string) => void
+  onCancelAsk: () => void
   onSubmitAsk: (e: FormEvent, seg: CodeSegment, segKey: string) => void
 }
 
@@ -67,6 +68,7 @@ export function MarginaliaCard({
   onOpenAsk,
   onAskInputChange,
   onSubmitAsk,
+  onCancelAsk,
 }: MarginaliaCardProps) {
   const [manualCollapsed, setManualCollapsed] = useState(false)
   const [showPitfalls, setShowPitfalls] = useState(false)
@@ -331,6 +333,7 @@ export function MarginaliaCard({
                     autoFocus
                     onChange={(e) => onAskInputChange(e.target.value)}
                   />
+                  {isAsking && <button type="button" className="qa-send" onClick={onCancelAsk}>停止生成</button>}
                   <button
                     type="submit"
                     className="qa-send"
