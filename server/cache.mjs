@@ -58,7 +58,14 @@ export function readCache(fileHash, provider) {
 
 export function writeCache(fileHash, provider, data, meta = null) {
   fs.mkdirSync(CACHE_DIR, { recursive: true })
-  fs.writeFileSync(cachePath(fileHash, provider), JSON.stringify(data, null, 2), 'utf-8')
+  const target = cachePath(fileHash, provider)
+  const temporary = `${target}.${crypto.randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(data, null, 2), 'utf-8')
+    fs.renameSync(temporary, target)
+  } finally {
+    if (fs.existsSync(temporary)) fs.unlinkSync(temporary)
+  }
   if (meta?.rootDir && meta?.relPath) {
     recordCachedPath(meta.rootDir, meta.relPath, provider, fileHash)
   }

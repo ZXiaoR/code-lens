@@ -253,7 +253,7 @@ function findGoSymbolInDir(rootDir, pkgDir, symbol, excludeFull = null) {
   return null
 }
 
-export function resolveSymbolTarget(rootDir, fromRelPath, spec, symbol) {
+export function resolveSymbolTarget(rootDir, fromRelPath, spec, symbol, { onRead } = {}) {
   const fromFull = resolveSafePath(rootDir, fromRelPath)
   if (!fromFull) return null
 
@@ -307,6 +307,7 @@ export function resolveSymbolTarget(rootDir, fromRelPath, spec, symbol) {
       const st = fs.statSync(full)
       if (!st.isFile() || st.size > 256 * 1024) return null
       content = fs.readFileSync(full, 'utf-8')
+      onRead?.({ path: relPath, content })
     } catch {
       return null
     }

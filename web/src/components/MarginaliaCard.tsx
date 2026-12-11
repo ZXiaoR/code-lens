@@ -19,6 +19,9 @@ export interface HoveredKeyLine {
 
 interface MarginaliaCardProps {
   seg: CodeSegment
+  onAnalyzeSection: (force?: boolean) => void
+  canAnalyzeSection: boolean
+  isAnalyzing: boolean
   segKey: string
   accentColor: string
   codeFolded: boolean
@@ -42,6 +45,9 @@ interface MarginaliaCardProps {
 
 export function MarginaliaCard({
   seg,
+  onAnalyzeSection,
+  canAnalyzeSection,
+  isAnalyzing,
   segKey,
   accentColor,
   codeFolded,
@@ -140,6 +146,26 @@ export function MarginaliaCard({
             >
               L{seg.startLine}–L{seg.endLine}
             </button>
+            {!isPending && (
+              <button
+                type="button"
+                className={`card-refresh-btn ${isAnalyzing ? 'is-spinning' : ''}`}
+                disabled={!canAnalyzeSection || isAnalyzing}
+                title={isAnalyzing ? '正在重新精读此段...' : '重新精读此段（刷新本段缓存）'}
+                aria-label="重新精读此段"
+                onClick={() => onAnalyzeSection(true)}
+              >
+                <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5V5.5H10.5"
+                    stroke="currentColor"
+                    strokeWidth="1.55"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            )}
             {!isPending && !codeFolded && (
               <button
                 type="button"
@@ -156,11 +182,33 @@ export function MarginaliaCard({
 
         {isPending ? (
           <div className="note-pending">
-            <span className="pending-dot" />
-            <span>正在解读...</span>
+            {isAnalyzing ? (
+              <>
+                <span className="pending-dot" />
+                <span className="pending-running-text">正在精读此段...</span>
+              </>
+            ) : (
+              <>
+                <span className="pending-label">待精读</span>
+                <button
+                  type="button"
+                  className="section-read-btn"
+                  disabled={!canAnalyzeSection}
+                  onClick={() => onAnalyzeSection(false)}
+                >
+                  精读此段
+                </button>
+              </>
+            )}
           </div>
         ) : !isCollapsed ? (
           <>
+            {isAnalyzing && (
+              <div className="note-refreshing-banner">
+                <span className="pending-dot" />
+                <span>正在重新精读此段...</span>
+              </div>
+            )}
             {seg.note && <p className="note-body">{seg.note}</p>}
 
             {seg.why && (

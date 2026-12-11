@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { analyzeSourceAstSync, warmAstForPath } from './ast.mjs'
+import { buildFileSkeleton } from './chunker.mjs'
 import {
   generateRepoAtlas,
   readAtlasCache,
@@ -116,13 +117,52 @@ function serveStatic(res, webDistDir, pathname) {
   fs.createReadStream(filePath).pipe(res)
 }
 
-function readAlignedCache(fileHash, cacheProvider, content, relPath) {
+function readAlignedCache(fileHash, cacheProvider, content, relPath, rootDir) {
   const cached = readCache(fileHash, cacheProvider)
   if (!cached || !Array.isArray(cached.segments)) return null
+  if (![2, 3].includes(cached.analysisVersion)) return null
+  if (cached.sourceRoot && (cached.sourceRoot !== rootDir || cached.sourcePath !== relPath)) return null
+  // Reuse partial work while an import remains missing; invalidate when its
+  // source becomes available, so a missing optional module never loses progress.
+  if (cached.unresolvedImports?.some((spec) => resolveImportTarget(rootDir, relPath, spec))) return null
+  for (const dep of cached.dependencyFiles || []) {
+    try {
+      const full = resolveSafePath(rootDir, dep.path)
+      if (!full || hashContent(fs.readFileSync(full, 'utf8')) !== dep.hash) return null
+    } catch { return null }
+  }
   if (!isAnnotationAlignedToAtoms(cached.segments, content.split('\n'), relPath)) {
     return null
   }
   return cached
+}
+
+function cacheSatisfies(annotation, mode, targetStartLine) {
+  if (!annotation) return false
+  if (mode === 'overview') return Boolean(annotation.summary)
+  if (mode === 'section') return annotation.segments.some((segment) => segment.startLine === targetStartLine && !segment.pending)
+  return annotation.segments.every((segment) => !segment.pending) &&
+    Boolean(annotation.summary) && annotation.overviewKind !== 'quick'
+}
+
+function checkpointWriter(fileHash, cacheProvider, repoRoot, relPath, provider) {
+  let recordedInput = 0
+  let recordedCached = 0
+  let recordedOutput = 0
+  return (annotation) => {
+    writeCache(fileHash, cacheProvider, annotation, { rootDir: repoRoot, relPath })
+    const usage = annotation.usage
+    if (usage && usage.total > recordedInput + recordedOutput) {
+      const input = usage.input - recordedInput
+      const output = usage.output - recordedOutput
+      appendUsageLog({ ts: annotation.analyzedAt, repo: path.basename(repoRoot), path: relPath,
+        provider, usage: { input, output, cachedInput: usage.cachedInput - recordedCached,
+          total: input + output, estimated: usage.estimated }, prompt: annotation.prompt })
+      recordedInput = usage.input
+      recordedCached = usage.cachedInput
+      recordedOutput = usage.output
+    }
+  }
 }
 
 export function createRequestHandler({ initialRootDir, defaultModel, webDistDir }) {
@@ -293,8 +333,10 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const astInfo = analyzeSourceAstSync(content, relPath)
         const fileHash = hashContent(content)
         const cacheProvider = provider + getAnalysisPromptTag(readPromptConfig())
-        const cached = readAlignedCache(fileHash, cacheProvider, content, relPath)
+        const cached = readAlignedCache(fileHash, cacheProvider, content, relPath, rootDir)
         if (cached) recordCachedPath(rootDir, relPath, cacheProvider, fileHash)
+        const isMd = /\.(md|mdx|markdown)$/i.test(relPath)
+        const skeleton = !cached && !isMd ? buildFileSkeleton(content, relPath) : undefined
         return sendJson(res, 200, {
           path: relPath,
           content,
@@ -302,6 +344,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           hash: fileHash,
           cached: Boolean(cached),
           annotation: cached,
+          skeleton,
           foldRanges: astInfo.foldRanges,
           outline: astInfo.outline,
         })
@@ -313,6 +356,12 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const relPath = String(body.path || '')
         const provider = String(body.provider || defaultModel)
         const force = Boolean(body.force)
+        const mode = body.mode || 'overview'
+        const targetStartLine = Number(body.targetStartLine)
+        if (!['overview', 'section', 'full'].includes(mode) ||
+          (mode === 'section' && (!Number.isInteger(targetStartLine) || targetStartLine < 1))) {
+          return sendJson(res, 400, { error: '无效的阅读模式或章节位置' })
+        }
         const fullPath = resolveSafePath(repoRoot, relPath)
         if (!fullPath || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
           return sendJson(res, 404, { error: 'File not found' })
@@ -326,29 +375,20 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const promptCfg = readPromptConfig()
         const cacheProvider = provider + getAnalysisPromptTag(promptCfg)
 
-        if (!force) {
-          const cached = readAlignedCache(fileHash, cacheProvider, content, relPath)
-          if (cached) return sendJson(res, 200, { cached: true, annotation: cached })
+        const seed = readAlignedCache(fileHash, cacheProvider, content, relPath, repoRoot)
+        if (!force && cacheSatisfies(seed, mode, targetStartLine)) {
+          return sendJson(res, 200, { cached: true, annotation: seed })
         }
+        const persist = checkpointWriter(fileHash, cacheProvider, repoRoot, relPath, provider)
 
-        const key = `${fileHash}:${cacheProvider}`
+        const key = `${repoRoot}:${relPath}:${fileHash}:${cacheProvider}:${mode}:${targetStartLine}:${force}`
         let promise = inflight.get(key)
         if (!promise) {
           console.log(`[code-lens] Analyzing ${relPath} via Ollama (${provider})...`)
-          promise = analyzeFileWithOllama({ relPath, content, model: provider, prompts: promptCfg })
-            .then((result) => {
-              writeCache(fileHash, cacheProvider, result, { rootDir: repoRoot, relPath })
-              appendUsageLog({
-                ts: result.analyzedAt,
-                repo: path.basename(repoRoot),
-                path: relPath,
-                provider,
-                elapsedMs: result.elapsedMs,
-                usage: result.usage,
-                prompt: result.prompt,
-              })
-              return result
-            })
+          promise = analyzeFileWithOllama({ rootDir: repoRoot, relPath, content, model: provider, prompts: promptCfg,
+            mode, targetStartLine, force, seed, onCheckpoint: persist,
+            loadCheckpoint: () => readAlignedCache(fileHash, cacheProvider, content, relPath, repoRoot),
+          })
             .finally(() => inflight.delete(key))
           inflight.set(key, promise)
         }
@@ -363,6 +403,12 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const relPath = String(body.path || '')
         const provider = String(body.provider || defaultModel)
         const force = Boolean(body.force)
+        const mode = body.mode || 'overview'
+        const targetStartLine = Number(body.targetStartLine)
+        if (!['overview', 'section', 'full'].includes(mode) ||
+          (mode === 'section' && (!Number.isInteger(targetStartLine) || targetStartLine < 1))) {
+          return sendJson(res, 400, { error: '无效的阅读模式或章节位置' })
+        }
         const fullPath = resolveSafePath(repoRoot, relPath)
         if (!fullPath || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
           return sendJson(res, 404, { error: 'File not found' })
@@ -382,7 +428,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         })
 
         const sendEvent = (payload) => {
-          if (!res.writableEnded) {
+          if (!res.writableEnded && !res.destroyed) {
             res.write(`data: ${JSON.stringify(payload)}\n\n`)
           }
         }
@@ -390,39 +436,35 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const promptCfg = readPromptConfig()
         const cacheProvider = provider + getAnalysisPromptTag(promptCfg)
 
-        if (!force) {
-          const cached = readAlignedCache(fileHash, cacheProvider, content, relPath)
-          if (cached) {
-            sendEvent({ type: 'done', cached: true, annotation: cached })
-            return res.end()
-          }
+        const seed = readAlignedCache(fileHash, cacheProvider, content, relPath, repoRoot)
+        if (!force && cacheSatisfies(seed, mode, targetStartLine)) {
+          sendEvent({ type: 'done', cached: true, annotation: seed })
+          return res.end()
         }
+        const persist = checkpointWriter(fileHash, cacheProvider, repoRoot, relPath, provider)
 
         const ac = new AbortController()
-        req.on('close', () => {
+        const onDisconnect = () => {
           if (!res.writableEnded) ac.abort()
-        })
+        }
+        res.on('close', onDisconnect)
+        if (res.destroyed) ac.abort()
 
         console.log(`[code-lens] Streaming analysis for ${relPath} via Ollama (${provider})...`)
         try {
           const result = await analyzeFileWithOllama({
+            rootDir: repoRoot,
             relPath,
             content,
             model: provider,
             prompts: promptCfg,
+            mode, targetStartLine, force, seed,
+            loadCheckpoint: () => readAlignedCache(fileHash, cacheProvider, content, relPath, repoRoot),
+            onCheckpoint: persist,
             signal: ac.signal,
             onProgress: (evt) => sendEvent(evt),
           })
-          writeCache(fileHash, cacheProvider, result, { rootDir: repoRoot, relPath })
-          appendUsageLog({
-            ts: result.analyzedAt,
-            repo: path.basename(repoRoot),
-            path: relPath,
-            provider,
-            elapsedMs: result.elapsedMs,
-            usage: result.usage,
-            prompt: result.prompt,
-          })
+          ac.signal.throwIfAborted()
           sendEvent({ type: 'done', cached: false, annotation: result })
         } catch (err) {
           if (err?.name !== 'AbortError') {
@@ -432,7 +474,8 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
             })
           }
         } finally {
-          if (!res.writableEnded) res.end()
+          res.off('close', onDisconnect)
+          if (!res.writableEnded && !res.destroyed) res.end()
         }
         return
       }

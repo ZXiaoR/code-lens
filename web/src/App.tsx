@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   analyzeFileStream,
+  type AnalysisMode,
   fetchAtlas,
   fetchFile,
   fetchMeta,
@@ -33,6 +34,8 @@ interface LiveJob {
   model: string
   statusText: string
   annotation?: FileAnnotation
+  mode?: AnalysisMode
+  targetStartLine?: number
 }
 
 function makeJobKey(model: string, relPath: string): string {
@@ -54,7 +57,6 @@ export function App() {
 
   const [currentFile, setCurrentFile] = useState<FileResponse | null>(null)
   const [fileHistory, setFileHistory] = useState<string[]>([])
-  const [autoAnalyze, setAutoAnalyze] = useState(false)
   const [runningJobs, setRunningJobs] = useState<Record<string, LiveJob>>({})
   const [errorStatus, setErrorStatus] = useState<{ path: string; text: string } | null>(null)
 
@@ -158,7 +160,7 @@ export function App() {
   }, [])
 
   const runAnalysis = useCallback(
-    async (targetPath: string, model: string, force: boolean) => {
+    async (targetPath: string, model: string, force: boolean, mode: AnalysisMode = 'overview', targetStartLine?: number) => {
       const key = makeJobKey(model, targetPath)
       // Only cancel an existing job for this exact file+model; other files keep running in background
       jobControllersRef.current.get(key)?.abort()
@@ -170,20 +172,33 @@ export function App() {
         ...prev,
         [key]: {
           path: targetPath,
-          model,
-          statusText: `正在切分并生成文件摘要 (${model})...`,
+          model, mode, targetStartLine,
+          statusText: mode === 'overview' ? `正在准备文件导览 (${model})...` : `正在准备精读 (${model})...`,
         },
       }))
 
-      let totalBatches = 0
-
+      let reportedTokens = 0
       try {
         await analyzeFileStream(targetPath, model, force, {
-          signal: ac.signal,
+          signal: ac.signal, mode, targetStartLine,
           onEvent: (evt) => {
+            if (ac.signal.aborted || jobControllersRef.current.get(key) !== ac) return
+            if ('annotation' in evt && evt.annotation) {
+              const annotation = evt.annotation
+              if (currentPathRef.current === targetPath && providerRef.current === model) {
+                setCurrentFile((prev) => prev?.path === targetPath ? { ...prev, annotation } : prev)
+              }
+              if (!(evt.type === 'done' && evt.cached)) {
+                const total = annotation.usage?.total || 0
+                if (total > reportedTokens) {
+                  const delta = total - reportedTokens
+                  setSessionTokens((value) => value + delta)
+                }
+                reportedTokens = total
+              }
+            }
             if (evt.type === 'init') {
-              totalBatches = evt.totalBatches
-              const initAnn: FileAnnotation = {
+              const initAnn: FileAnnotation = evt.annotation || {
                 summary: '',
                 flow: '',
                 provider: model,
@@ -193,11 +208,10 @@ export function App() {
                 ...prev,
                 [key]: {
                   path: targetPath,
-                  model,
-                  statusText:
-                    evt.totalBatches > 0
-                      ? `已切分代码块，正在生成全文件摘要 (${model})...`
-                      : `正在整理结果...`,
+                  model, mode, targetStartLine,
+                  statusText: mode === 'overview' ? '正在生成文件导览...' :
+                    mode === 'section' ? `正在精读 L${targetStartLine} 起的代码段...` :
+                    `正在精读 · 剩余 ${evt.totalBatches} 批...`,
                   annotation: initAnn,
                 },
               }))
@@ -213,10 +227,12 @@ export function App() {
                   },
                 }
               })
+            } else if (evt.type === 'summarizing') {
+              setRunningJobs((prev) => {
+                const cur = prev[key]
+                return cur ? { ...prev, [key]: { ...cur, statusText: evt.kind === 'quick' ? '正在生成文件导览...' : '正在汇总全文概览...' } } : prev
+              })
             } else if (evt.type === 'overview') {
-              if (typeof evt.totalBatches === 'number') {
-                totalBatches = evt.totalBatches
-              }
               setRunningJobs((prev) => {
                 const cur = prev[key]
                 if (!cur) return prev
@@ -224,18 +240,15 @@ export function App() {
                   ...prev,
                   [key]: {
                     ...cur,
-                    statusText:
-                      totalBatches > 0
-                        ? `章节已按语义归并 · 正在解读 0/${totalBatches} 批...`
-                        : `摘要就绪 · 正在收尾...`,
-                    annotation: cur.annotation
+                    statusText: `文件概览已生成 · 正在保存缓存...`,
+                    annotation: evt.annotation || (cur.annotation
                       ? {
                           ...cur.annotation,
                           summary: evt.summary,
                           flow: evt.flow,
                           segments: evt.segments ?? cur.annotation.segments,
                         }
-                      : cur.annotation,
+                      : cur.annotation),
                   },
                 }
               })
@@ -249,11 +262,11 @@ export function App() {
                     ...cur,
                     statusText:
                       evt.batchIndex < evt.totalBatches
-                        ? `已出 ${evt.batchIndex}/${evt.totalBatches} 批 · 边看边算中...`
-                        : `全部批次完成 · 正在保存缓存...`,
-                    annotation: cur.annotation
+                        ? `正在精读 ${evt.batchIndex}/${evt.totalBatches} 批`
+                        : mode === 'section' ? '本段精读已保存' : '段落已读完 · 正在汇总全文概览...',
+                    annotation: evt.annotation || (cur.annotation
                       ? { ...cur.annotation, segments: evt.segments }
-                      : cur.annotation,
+                      : cur.annotation),
                   },
                 }
               })
@@ -263,8 +276,6 @@ export function App() {
               }
               if (evt.cached) {
                 setCacheHits((n) => n + 1)
-              } else if (evt.annotation.usage?.total) {
-                setSessionTokens((n) => n + (evt.annotation.usage?.total || 0))
               }
               if (currentPathRef.current === targetPath && providerRef.current === model) {
                 setCurrentFile((prev) =>
@@ -287,13 +298,13 @@ export function App() {
       } finally {
         if (jobControllersRef.current.get(key) === ac) {
           jobControllersRef.current.delete(key)
+          setRunningJobs((prev) => {
+            if (!(key in prev)) return prev
+            const next = { ...prev }
+            delete next[key]
+            return next
+          })
         }
-        setRunningJobs((prev) => {
-          if (!(key in prev)) return prev
-          const next = { ...prev }
-          delete next[key]
-          return next
-        })
       }
     },
     [],
@@ -332,11 +343,6 @@ export function App() {
         if (data.cached && data.annotation) {
           setCachedPaths((prev) => new Set(prev).add(relPath))
           setCacheHits((n) => n + 1)
-        } else if (!data.annotation && autoAnalyze) {
-          const key = makeJobKey(model, relPath)
-          if (!jobControllersRef.current.has(key)) {
-            void runAnalysis(relPath, model, false)
-          }
         }
       } catch (err) {
         setErrorStatus({
@@ -345,7 +351,7 @@ export function App() {
         })
       }
     },
-    [provider, autoAnalyze, runAnalysis],
+    [provider],
   )
 
   const handleToggleDir = useCallback((dirPath: string) => {
@@ -446,19 +452,13 @@ export function App() {
         onSwitchRepo={handleSwitchRepo}
         sessionTokens={sessionTokens}
         cacheHits={cacheHits}
-        autoAnalyze={autoAnalyze}
-        onToggleAutoAnalyze={setAutoAnalyze}
         provider={provider}
         availableProviders={availableProviders}
         ollamaStatus={ollamaStatus}
         recommendedModel={recommendedModel}
         onRecheckOllama={() => void refreshMeta(true)}
         onChangeProvider={handleChangeProvider}
-        canAnalyze={Boolean(currentFile)}
-        isBusy={Boolean(activeJob)}
         isCustomPrompt={isCustomPrompt}
-        onAnalyze={() => currentFile && void runAnalysis(currentFile.path, provider, false)}
-        onReanalyze={() => currentFile && void runAnalysis(currentFile.path, provider, true)}
         onOpenUsage={() => setUsageModalOpen(true)}
         onOpenPrompts={() => setPromptModalOpen(true)}
         onGoHome={() => setCurrentFile(null)}
@@ -486,9 +486,17 @@ export function App() {
           <CodeReader
             file={effectiveFile}
             provider={provider}
+            ollamaReady={ollamaStatus === 'ready'}
+            recommendedModel={recommendedModel}
+            isBusy={Boolean(activeJob)}
             statusText={effectiveStatusText}
             statusKind={effectiveStatusKind}
             canCancel={Boolean(activeJob)}
+            canAnalyzeSection={!activeJob && ollamaStatus === 'ready'}
+            analyzingStartLine={activeJob?.targetStartLine}
+            onRunGuide={(force = false) => void runAnalysis(currentFile.path, provider, force, 'overview')}
+            onRunFull={(force = false) => void runAnalysis(currentFile.path, provider, force, 'full')}
+            onAnalyzeSection={(startLine, force = false) => void runAnalysis(currentFile.path, provider, force, 'section', startLine)}
             onCancel={() => cancelAnalysis(currentFile.path, provider)}
             canGoBack={fileHistory.length > 0}
             onGoBack={handleGoBack}

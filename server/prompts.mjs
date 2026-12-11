@@ -180,12 +180,12 @@ export function isCustomPromptConfig(cfg) {
 
 export function getAnalysisPromptTag(cfg) {
   if (cfg.block === DEFAULT_PROMPTS.block && cfg.overview === DEFAULT_PROMPTS.overview) {
-    return ''
+    return '-a2'
   }
   const h = crypto
     .createHash('sha256')
     .update(`${cfg.overview}\n---\n${cfg.block}`)
     .digest('hex')
     .slice(0, 8)
-  return `-p${h}`
+  return `-a2-p${h}`
 }

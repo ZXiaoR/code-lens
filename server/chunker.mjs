@@ -921,57 +921,11 @@ export function isAnnotationAlignedToAtoms(segments, lines, relPath = 'file.ts')
   return true
 }
 
-/**
- * Compact numbered catalog of Atomic Units for Pass 1 (`summary` + `flow` + semantic `sections`).
- */
-export function buildAtomicCatalogForPass1(lines, atoms) {
-  return atoms
-    .map((a) => {
-      const span = a.endLine - a.startLine + 1
-      if (a.kind === 'import') {
-        const impPreview = lines
-          .slice(a.startLine - 1, Math.min(a.endLine, a.startLine + 6))
-          .join('\n')
-        return `U${a.unitId} (L${a.startLine}-L${a.endLine}, ${span}行) [import]:\n${impPreview}`
-      }
-      const scopeTag = a.scope
-        ? ` [${a.scope.kind === 'class' ? 'class' : 'fn'} ${a.scope.symbol}]`
-        : ''
-      const thinTag = a.isThin ? ' [薄封装/简单声明]' : a.isHeavyCore ? ' [核心逻辑]' : ''
-      const codePreview = lines
-        .slice(a.startLine - 1, a.endLine)
-        .map((l) => l.trim())
-        .filter((l) => l && !l.startsWith('*') && !l.startsWith('*/'))
-        .slice(0, 3)
-        .join(' | ')
-      return `U${a.unitId} (L${a.startLine}-L${a.endLine}, ${span}行)${scopeTag}${thinTag}: ${codePreview.slice(0, 160)}`
-    })
-    .join('\n')
-}
-
 function formatParentHint(b) {
   if (!b.parentGroup) return ''
   const kindLabel = b.parentGroup.kind === 'class' ? '所属类' : '所属外层函数'
   const unitLabel = b.parentGroup.kind === 'class' ? '章节' : '阶段'
   return ` | ${kindLabel}: ${b.parentGroup.symbol} (L${b.parentGroup.startLine}-L${b.parentGroup.endLine}) · ${unitLabel} ${b.parentGroup.partIndex}/${b.parentGroup.partCount}`
-}
-
-export function buildSkeletonContext(blocks) {
-  return blocks
-    .map((b) => {
-      if (b.kind === 'import') {
-        return `=== BLOCK ${b.id} (L${b.startLine}-L${b.endLine}) [IMPORTS] ===\n${b.code}`
-      }
-      const preview = b.code
-        .split('\n')
-        .filter((l) => l.trim())
-        .slice(0, 6)
-        .join('\n')
-      const parentHint = formatParentHint(b)
-      const refHint = b.refs.length ? ` | 同文件引用: ${b.refs.join(', ')}` : ''
-      return `=== BLOCK ${b.id} (L${b.startLine}-L${b.endLine}${parentHint}${refHint}) ===\n${preview}\n...`
-    })
-    .join('\n\n')
 }
 
 export function formatNumberedBlock(b) {
@@ -1082,4 +1036,17 @@ export function buildPendingSegment(b) {
     pitfalls: [],
     pending: true,
   }
+}
+
+export function buildFileSkeleton(content, relPath = 'file.ts') {
+  const lines = content.split('\n')
+  const blocks = chunkSourceIntoBlocks(lines, relPath)
+  let totalCount = 0
+  const segments = blocks.map((b) => {
+    const local = buildLocalTrivialSegment(b)
+    if (local) return local
+    totalCount++
+    return buildPendingSegment(b)
+  })
+  return { segments, totalCount }
 }

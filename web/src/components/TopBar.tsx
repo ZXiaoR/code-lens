@@ -9,19 +9,13 @@ interface TopBarProps {
   onSwitchRepo: (targetPath: string) => Promise<void>
   sessionTokens: number
   cacheHits: number
-  autoAnalyze: boolean
-  onToggleAutoAnalyze: (v: boolean) => void
   provider: string
   availableProviders: string[]
   ollamaStatus: OllamaStatus
   recommendedModel: string
   onRecheckOllama: () => void
   onChangeProvider: (p: string) => void
-  canAnalyze: boolean
-  isBusy: boolean
   isCustomPrompt: boolean
-  onAnalyze: () => void
-  onReanalyze: () => void
   onOpenUsage: () => void
   onOpenPrompts: () => void
   onGoHome: () => void
@@ -35,19 +29,13 @@ export function TopBar({
   onSwitchRepo,
   sessionTokens,
   cacheHits,
-  autoAnalyze,
-  onToggleAutoAnalyze,
   provider,
   availableProviders,
   ollamaStatus,
   recommendedModel,
   onRecheckOllama,
   onChangeProvider,
-  canAnalyze,
-  isBusy,
   isCustomPrompt,
-  onAnalyze,
-  onReanalyze,
   onOpenUsage,
   onOpenPrompts,
   onGoHome,
@@ -137,20 +125,6 @@ export function TopBar({
         </button>
 
         <span className="ctrl-sep" aria-hidden="true" />
-
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoAnalyze}
-          className={`switch-btn ${autoAnalyze ? 'is-on' : ''}`}
-          title={autoAnalyze ? '已开启：打开文件自动解读' : '已关闭：打开文件不自动解读'}
-          onClick={() => onToggleAutoAnalyze(!autoAnalyze)}
-        >
-          <span className="switch-track">
-            <span className="switch-thumb" />
-          </span>
-          <span className="switch-label">自动</span>
-        </button>
 
         <div ref={dropdownRef} className="model-dropdown">
           <button
@@ -266,50 +240,6 @@ export function TopBar({
               )}
             </div>
           )}
-        </div>
-
-        <div className="action-group">
-          <button
-            type="button"
-            className="btn-run"
-            disabled={!canAnalyze || isBusy || ollamaStatus !== 'ready'}
-            title={
-              ollamaStatus !== 'ready'
-                ? `请先准备本地模型 (ollama pull ${recommendedModel})`
-                : '解读当前文件'
-            }
-            onClick={onAnalyze}
-          >
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4L8 1.8Z"
-                fill="currentColor"
-              />
-            </svg>
-            <span>{isBusy ? '解读中' : '解读'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn-icon"
-            disabled={!canAnalyze || isBusy || ollamaStatus !== 'ready'}
-            title={
-              ollamaStatus !== 'ready'
-                ? `请先准备本地模型 (ollama pull ${recommendedModel})`
-                : '强制重算（忽略缓存）'
-            }
-            aria-label="强制重算"
-            onClick={onReanalyze}
-          >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5V5.5H10.5"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
         </div>
       </div>
     </header>

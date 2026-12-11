@@ -68,10 +68,12 @@ test('cancellation between malformed output and retry stops immediately', async 
   assert.equal(count, 1)
 })
 
-test('file analysis falls back to local sections and splits failed batches without losing completed results', async (t) => {
+test('file analysis reads source first, splits failed groups, and summarizes only after all blocks', async (t) => {
   const requests = []
   const events = []
   let overviewCalls = 0
+  let failedBatch = null
+  const completed = new Set()
   t.mock.method(globalThis, 'fetch', async (_, init) => {
     const body = JSON.parse(init.body)
     requests.push(body)
@@ -79,37 +81,68 @@ test('file analysis falls back to local sections and splits failed batches witho
     const ids = user.match(/仅输出区块 id 为 \[([\d, ]+)\]/)?.[1].split(',').map(Number)
     if (!ids) {
       overviewCalls++
-      return response(overviewCalls <= 2 ? '{"sections": [' : '{"summary":"文件摘要","flow":"输入 → 处理"}')
+      assert.equal(completed.size, 14)
+      assert.match(user, /已完成精读的证据/)
+      assert.match(user, /说明 14/)
+      return response('{"summary":"文件摘要","flow":"输入 → 处理"}')
     }
-    // First batch succeeds, the second needs splitting. Completed IDs should
-    // not be requested again while recovering the remaining blocks.
-    if (ids.length > 1 && ids[0] > 3) return response('{"blocks": [')
+    assert.equal(overviewCalls, 0)
+    assert.equal(body.think, false)
+    assert.equal(body.format.type, 'object')
+    assert.match(user, /return items.map/)
+    if (ids.length > 1 && ids[0] > 1) {
+      failedBatch = ids
+      return response('{"blocks": [')
+    }
+    for (const id of ids) {
+      assert.ok(!completed.has(id), 'completed blocks must not be regenerated')
+      completed.add(id)
+    }
     return response(JSON.stringify({ blocks: ids.map((id) => ({
-      id, title: `标题 ${id}`, role: `说明 ${id}`, importance: 'core', category: 'core',
+      id, title: `标题 ${id}`, role: `说明 ${id}`, importance: 'normal', category: 'core',
+      why: '', keyLines: [], pitfalls: [],
     })) }))
   })
-  const content = Array.from({ length: 6 }, (_, i) => [
-    `export function work${i}(items) {`,
-    '  const result = []',
-    '  for (const item of items) {',
-    '    if (item.active) {',
-    '      result.push(item.value * 2)',
-    '    } else {',
-    '      result.push(0)',
-    '    }',
-    '  }',
-    '  return result',
-    '}',
-  ].join('\n')).join('\n\n')
+  const content = Array.from({ length: 14 }, (_, i) =>
+    `export function work${i}(items) {\n  return items.map(item => item.value * 2)\n}`,
+  ).join('\n\n')
   const result = await analyzeFileWithOllama({
     relPath: 'recovery.js', content, model: 'test', onProgress: (event) => events.push(event),
   })
-  assert.equal(overviewCalls, 3)
+  assert.ok(failedBatch?.length > 1)
+  assert.equal(overviewCalls, 1)
   assert.equal(result.summary, '文件摘要')
-  assert.equal(result.segments.length, 6)
+  assert.equal(result.segments.length, 14)
   assert.ok(result.segments.every((segment) => segment.note.startsWith('说明')))
-  assert.equal(events.filter((event) => event.type === 'batch').length, 4)
-  assert.equal(requests.filter((body) => body.messages[1].content.includes('id 为 [1, 2, 3]')).length, 1)
+  assert.ok(events.findIndex((event) => event.type === 'overview') > events.findLastIndex((event) => event.type === 'batch'))
   assert.equal(result.usage.total, requests.length * 30)
-  assert.ok(requests[0].options.num_predict > 768)
+  assert.equal(result.analysisVersion, 3)
+})
+
+test('large evidence sets are summarized hierarchically without dropping chapters', async (t) => {
+  let blockCalls = 0
+  const completedIds = new Set()
+  let summaryCalls = 0
+  const evidenceSources = new Set()
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const user = JSON.parse(init.body).messages[1].content
+    const ids = user.match(/仅输出区块 id 为 \[([\d, ]+)\]/)?.[1].split(',').map(Number)
+    if (ids) {
+      blockCalls++
+      ids.forEach((id) => completedIds.add(id))
+      return response(JSON.stringify({ blocks: ids.map((id) => ({
+        id, title: `章节 ${id}`, role: '根据输入改变状态。'.repeat(300), why: '',
+        importance: 'core', category: 'core', keyLines: [], pitfalls: [],
+      })) }))
+    }
+    assert.equal(completedIds.size, 6)
+    summaryCalls++
+    for (const match of user.matchAll(/evidence\.js:L\d+-L\d+/g)) evidenceSources.add(match[0])
+    return response(JSON.stringify({ summary: `汇总 ${summaryCalls}：处理输入并改变状态`, flow: '输入 → 判断 → 更新状态' }))
+  })
+  const content = Array.from({ length: 6 }, (_, i) => `function phase${i}(items) {\n for (const item of items) {\n  if (item.active) console.log(item)\n }\n}`).join('\n\n')
+  const result = await analyzeFileWithOllama({ relPath: 'evidence.js', content, model: 'test' })
+  assert.equal(result.segments.length, 6)
+  assert.equal(evidenceSources.size, 6)
+  assert.ok(summaryCalls > 1)
 })

@@ -69,17 +69,21 @@ export async function analyzeFile(
   )
 }
 
+export type AnalysisMode = 'overview' | 'section' | 'full'
+
 export type AnalyzeStreamEvent =
-  | { type: 'init'; segments: CodeSegment[]; totalBatches: number; skippedCount?: number }
+  | { type: 'init'; segments: CodeSegment[]; totalBatches: number; skippedCount?: number; annotation?: FileAnnotation; mode?: AnalysisMode }
   | { type: 'queued'; position: number }
+  | { type: 'summarizing'; kind?: 'quick' | 'full' }
   | {
       type: 'overview'
       summary: string
       flow: string
       segments?: CodeSegment[]
       totalBatches?: number
+      annotation?: FileAnnotation
     }
-  | { type: 'batch'; batchIndex: number; totalBatches: number; segments: CodeSegment[] }
+  | { type: 'batch'; batchIndex: number; totalBatches: number; segments: CodeSegment[]; annotation?: FileAnnotation }
   | { type: 'done'; cached: boolean; annotation: FileAnnotation }
   | { type: 'error'; error: string }
 
@@ -87,13 +91,13 @@ export async function analyzeFileStream(
   relPath: string,
   provider: string,
   force = false,
-  opts: { signal?: AbortSignal; onEvent: (evt: AnalyzeStreamEvent) => void },
+  opts: { signal?: AbortSignal; onEvent: (evt: AnalyzeStreamEvent) => void; mode?: AnalysisMode; targetStartLine?: number },
 ): Promise<void> {
   const res = await fetch('/api/analyze-stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: opts.signal,
-    body: JSON.stringify({ path: relPath, provider, force }),
+    body: JSON.stringify({ path: relPath, provider, force, mode: opts.mode || 'overview', targetStartLine: opts.targetStartLine }),
   })
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))

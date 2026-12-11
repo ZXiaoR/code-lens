@@ -1,6 +1,31 @@
 import type { KeyboardEvent } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { LineMatchRange } from '../lib/highlight'
 import type { OutlineSymbol } from '../lib/symbolJump'
+
+export interface SearchMatchState {
+  activeLine: number | null
+  matchedLines: Set<number>
+  rangesByLine: Map<number, LineMatchRange[]>
+}
+
+export const EMPTY_SEARCH_MATCHES: SearchMatchState = {
+  activeLine: null,
+  matchedLines: new Set(),
+  rangesByLine: new Map(),
+}
+
+interface Occurrence {
+  line: number
+  startCol: number
+  endCol: number
+}
+
+const WORD_CHAR_RE = /[\p{L}\p{N}_$]/u
+
+function isWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && WORD_CHAR_RE.test(ch))
+}
 
 interface FileSearchBarProps {
   open: boolean
@@ -9,7 +34,7 @@ interface FileSearchBarProps {
   offsetForNotes: boolean
   lines: string[]
   symbols: OutlineSymbol[]
-  onActiveMatchChange: (info: { activeLine: number | null; matchedLines: Set<number> }) => void
+  onActiveMatchChange: (info: SearchMatchState) => void
   onJumpToLine: (lineNum: number, smooth?: boolean) => void
   onClose: () => void
 }
@@ -26,6 +51,8 @@ export function FileSearchBar({
   onClose,
 }: FileSearchBarProps) {
   const [query, setQuery] = useState('')
+  const [matchCase, setMatchCase] = useState(false)
+  const [wholeWord, setWholeWord] = useState(false)
   const [matchIdx, setMatchIdx] = useState(0)
   const [symbolMenuOpen, setSymbolMenuOpen] = useState(false)
   const [symbolIdx, setSymbolIdx] = useState(0)
@@ -46,7 +73,7 @@ export function FileSearchBar({
       })
     } else {
       setSymbolMenuOpen(false)
-      onActiveMatchChange({ activeLine: null, matchedLines: new Set() })
+      onActiveMatchChange(EMPTY_SEARCH_MATCHES)
     }
   }, [open, focusSeq, onActiveMatchChange])
 
@@ -56,53 +83,92 @@ export function FileSearchBar({
   const symbolFilter = useMemo(() => {
     const trimmed = query.trim()
     const raw = trimmed.startsWith('@') ? trimmed.slice(1).trim() : trimmed
-    return raw.toLowerCase()
-  }, [query])
+    return matchCase ? raw : raw.toLowerCase()
+  }, [query, matchCase])
 
   const filteredSymbols = useMemo(() => {
     if (!symbolFilter) return symbols
-    return symbols.filter((s) => s.name.toLowerCase().includes(symbolFilter))
-  }, [symbols, symbolFilter])
+    return symbols.filter((s) =>
+      (matchCase ? s.name : s.name.toLowerCase()).includes(symbolFilter),
+    )
+  }, [symbols, symbolFilter, matchCase])
 
   useEffect(() => {
     setSymbolIdx(0)
   }, [symbolFilter, showSymbols])
 
-  const matchedLineList = useMemo(() => {
-    if (isAtSymbolMode) return []
-    const q = query.trim().toLowerCase()
-    if (!q) return []
-    const out: number[] = []
+  const occurrences = useMemo<Occurrence[]>(() => {
+    if (isAtSymbolMode || query.length === 0) return []
+    const needle = matchCase ? query : query.toLowerCase()
+    const needleLen = needle.length
+    if (needleLen === 0) return []
+
+    const out: Occurrence[] = []
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].toLowerCase().includes(q)) {
-        out.push(i + 1)
+      const rawLine = lines[i]
+      const hay = matchCase ? rawLine : rawLine.toLowerCase()
+      let from = 0
+      while (from <= hay.length - needleLen) {
+        const idx = hay.indexOf(needle, from)
+        if (idx === -1) break
+        const end = idx + needleLen
+        const boundaryOk =
+          !wholeWord || (!isWordChar(rawLine[idx - 1]) && !isWordChar(rawLine[end]))
+        if (boundaryOk) {
+          out.push({ line: i + 1, startCol: idx, endCol: end })
+        }
+        from = idx + Math.max(1, needleLen)
       }
     }
     return out
-  }, [lines, query, isAtSymbolMode])
+  }, [lines, query, matchCase, wholeWord, isAtSymbolMode])
+
+  const emitMatchState = (activeIndex: number, list: Occurrence[]) => {
+    if (list.length === 0) {
+      onActiveMatchChange(EMPTY_SEARCH_MATCHES)
+      return
+    }
+    const matchedLines = new Set<number>()
+    const rangesByLine = new Map<number, LineMatchRange[]>()
+    for (let i = 0; i < list.length; i++) {
+      const occ = list[i]
+      matchedLines.add(occ.line)
+      const arr = rangesByLine.get(occ.line)
+      const item: LineMatchRange = {
+        startCol: occ.startCol,
+        endCol: occ.endCol,
+        active: i === activeIndex,
+      }
+      if (arr) arr.push(item)
+      else rangesByLine.set(occ.line, [item])
+    }
+    onActiveMatchChange({
+      activeLine: list[activeIndex].line,
+      matchedLines,
+      rangesByLine,
+    })
+  }
 
   useEffect(() => {
     if (!open) return
-    if (matchedLineList.length === 0) {
+    if (occurrences.length === 0) {
       setMatchIdx(0)
-      onActiveMatchChange({ activeLine: null, matchedLines: new Set() })
+      onActiveMatchChange(EMPTY_SEARCH_MATCHES)
       return
     }
     setMatchIdx(0)
-    const first = matchedLineList[0]
-    onActiveMatchChange({ activeLine: first, matchedLines: new Set(matchedLineList) })
-    onJumpToLine(first, false)
-  }, [matchedLineList, open])
+    emitMatchState(0, occurrences)
+    onJumpToLine(occurrences[0].line, false)
+  }, [occurrences, open])
 
   if (!open) return null
 
   const stepMatch = (delta: number) => {
-    if (matchedLineList.length === 0) return
-    const nextIdx = (matchIdx + delta + matchedLineList.length) % matchedLineList.length
+    if (occurrences.length === 0) return
+    const nextIdx = (matchIdx + delta + occurrences.length) % occurrences.length
     setMatchIdx(nextIdx)
-    const targetLine = matchedLineList[nextIdx]
-    onActiveMatchChange({ activeLine: targetLine, matchedLines: new Set(matchedLineList) })
-    onJumpToLine(targetLine, false)
+    emitMatchState(nextIdx, occurrences)
+    onJumpToLine(occurrences[nextIdx].line, false)
   }
 
   const pickSymbol = (sym: OutlineSymbol) => {
@@ -114,6 +180,17 @@ export function FileSearchBar({
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.altKey && e.code === 'KeyC') {
+      e.preventDefault()
+      setMatchCase((v) => !v)
+      return
+    }
+    if (e.altKey && e.code === 'KeyW') {
+      e.preventDefault()
+      setWholeWord((v) => !v)
+      return
+    }
+
     if (e.key === 'Escape') {
       e.preventDefault()
       if (symbolMenuOpen && !isAtSymbolMode) {
@@ -155,7 +232,7 @@ export function FileSearchBar({
     }
   }
 
-  const hasTextQuery = !isAtSymbolMode && query.trim().length > 0
+  const hasTextQuery = !isAtSymbolMode && query.length > 0
 
   return (
     <div className={`vscode-find-widget ${offsetForNotes ? 'with-notes' : ''}`}>
@@ -169,10 +246,37 @@ export function FileSearchBar({
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
         />
-        <span className={`vscode-find-count ${hasTextQuery && matchedLineList.length === 0 ? 'is-empty' : ''}`}>
+        <button
+          type="button"
+          aria-pressed={matchCase}
+          className={`find-opt-btn ${matchCase ? 'is-active' : ''}`}
+          title="区分大小写 (⌥C / Alt+C)"
+          aria-label="区分大小写"
+          onClick={() => {
+            setMatchCase((v) => !v)
+            inputRef.current?.focus()
+          }}
+        >
+          Aa
+        </button>
+        <button
+          type="button"
+          aria-pressed={wholeWord}
+          className={`find-opt-btn is-whole-word ${wholeWord ? 'is-active' : ''}`}
+          title="全词匹配 (⌥W / Alt+W)"
+          aria-label="全词匹配"
+          onClick={() => {
+            setWholeWord((v) => !v)
+            inputRef.current?.focus()
+          }}
+        >
+          <span className="ww-glyph">ab</span>
+        </button>
+        <span className="find-bar-sep" aria-hidden="true" />
+        <span className={`vscode-find-count ${hasTextQuery && occurrences.length === 0 ? 'is-empty' : ''}`}>
           {hasTextQuery
-            ? matchedLineList.length > 0
-              ? `${matchIdx + 1}/${matchedLineList.length}`
+            ? occurrences.length > 0
+              ? `${matchIdx + 1}/${occurrences.length}`
               : '无结果'
             : ''}
         </span>
@@ -193,7 +297,7 @@ export function FileSearchBar({
         <button
           type="button"
           className="find-icon-btn"
-          disabled={matchedLineList.length === 0}
+          disabled={occurrences.length === 0}
           title="上一个 (Shift+Enter)"
           aria-label="上一个匹配"
           onClick={() => stepMatch(-1)}
@@ -203,7 +307,7 @@ export function FileSearchBar({
         <button
           type="button"
           className="find-icon-btn"
-          disabled={matchedLineList.length === 0}
+          disabled={occurrences.length === 0}
           title="下一个 (Enter)"
           aria-label="下一个匹配"
           onClick={() => stepMatch(1)}

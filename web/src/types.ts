@@ -55,6 +55,11 @@ export interface FileAnnotation {
   usage?: TokenUsage
   prompt?: string
   analyzedAt?: string
+  overviewKind?: 'quick' | 'full'
+  guideEvidence?: { startLine: number; endLine: number; symbol?: string | null }[]
+  complete?: boolean
+  completedCount?: number
+  totalCount?: number
   segments: CodeSegment[]
 }
 
@@ -64,6 +69,11 @@ export interface FileOutlineSymbol {
   kind: 'fn' | 'class' | 'type'
 }
 
+export interface FileSkeleton {
+  segments: CodeSegment[]
+  totalCount: number
+}
+
 export interface FileResponse {
   path: string
   content: string
@@ -71,6 +81,7 @@ export interface FileResponse {
   hash: string
   cached: boolean
   annotation: FileAnnotation | null
+  skeleton?: FileSkeleton
   foldRanges?: [number, number][]
   outline?: FileOutlineSymbol[]
 }

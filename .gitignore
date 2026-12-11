@@ -5,3 +5,5 @@ web/dist/
 *.log
 .env
 .env.*
+artifacts/
+/local-tests/

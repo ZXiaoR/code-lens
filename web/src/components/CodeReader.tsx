@@ -3,21 +3,29 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { askAboutBlock } from '../api/client'
 import { computeFoldRanges, getTopLevelFoldStarts } from '../lib/foldRanges'
 import { formatDuration } from '../lib/format'
-import { detectLanguage, highlightCodeLine } from '../lib/highlight'
+import { applySearchMarksToHtml, detectLanguage, highlightCodeLine } from '../lib/highlight'
 import { computeFileIndentGuides } from '../lib/indentGuides'
 import { isMarkdownPath, renderMarkdownHtml } from '../lib/markdown'
 import { extractFileSymbols, linkifySymbolsInHtml } from '../lib/symbolJump'
 import type { CodeSegment, FileAnnotation, FileResponse, ParentGroupInfo } from '../types'
-import { FileSearchBar } from './FileSearchBar'
+import { EMPTY_SEARCH_MATCHES, FileSearchBar, type SearchMatchState } from './FileSearchBar'
 import { MarginaliaCard, type HoveredKeyLine, type QaItem } from './MarginaliaCard'
 
 interface CodeReaderProps {
   file: FileResponse | null
   provider: string
+  ollamaReady: boolean
+  recommendedModel: string
+  isBusy: boolean
   statusText: string
   statusKind: '' | 'cached' | 'loading' | 'error'
   canCancel?: boolean
   onCancel?: () => void
+  onRunGuide: (force?: boolean) => void
+  onRunFull: (force?: boolean) => void
+  onAnalyzeSection: (startLine: number, force?: boolean) => void
+  canAnalyzeSection: boolean
+  analyzingStartLine?: number
   canGoBack: boolean
   onGoBack: () => void
   onClickImport: (spec: string) => void
@@ -212,6 +220,9 @@ function buildCrossScrollConnector(
 export function CodeReader({
   file,
   provider,
+  ollamaReady,
+  recommendedModel,
+  isBusy,
   statusText,
   statusKind,
   canCancel,
@@ -222,16 +233,23 @@ export function CodeReader({
   onClickSymbol,
   jumpTarget,
   onAddTokens,
+  onRunGuide,
+  onRunFull,
+  onAnalyzeSection,
+  canAnalyzeSection,
+  analyzingStartLine,
 }: CodeReaderProps) {
   const readerRef = useRef<HTMLElement>(null)
   const splitRef = useRef<HTMLDivElement>(null)
   const codePaneRef = useRef<HTMLDivElement>(null)
   const railRef = useRef<HTMLElement>(null)
   const mdRef = useRef<HTMLElement>(null)
+  const refreshMenuRef = useRef<HTMLDivElement>(null)
   const cardElsRef = useRef<Record<string, HTMLDivElement | null>>({})
   const badgeElsRef = useRef<Record<string, HTMLButtonElement | null>>({})
   const rafRef = useRef<number>(0)
 
+  const [refreshMenuOpen, setRefreshMenuOpen] = useState(false)
   const [showNotes, setShowNotes] = useState(true)
   const [noteWidth, setNoteWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('code-lens:noteWidth'))
@@ -253,10 +271,7 @@ export function CodeReader({
   const [mdMode, setMdMode] = useState<'preview' | 'source'>('preview')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchFocusSeq, setSearchFocusSeq] = useState(0)
-  const [searchMatches, setSearchMatches] = useState<{
-    activeLine: number | null
-    matchedLines: Set<number>
-  }>({ activeLine: null, matchedLines: new Set() })
+  const [searchMatches, setSearchMatches] = useState<SearchMatchState>(EMPTY_SEARCH_MATCHES)
 
   const registerCardEl = useCallback((key: string, el: HTMLDivElement | null) => {
     cardElsRef.current[key] = el
@@ -308,25 +323,27 @@ export function CodeReader({
   )
   const indentGuides = useMemo(() => computeFileIndentGuides(lines), [lines])
 
+  const baseSegments = file?.annotation?.segments ?? file?.skeleton?.segments
+
   const foldRanges = useMemo(() => {
     const base =
       file?.foldRanges && file.foldRanges.length > 0
         ? new Map<number, number>(file.foldRanges)
         : computeFoldRanges(lines)
-    if (file?.annotation?.segments) {
-      for (const seg of file.annotation.segments) {
+    if (baseSegments) {
+      for (const seg of baseSegments) {
         if (seg.category === 'setup' && seg.startLine === 1 && seg.endLine > 2 && !base.has(1)) {
           base.set(1, seg.endLine)
         }
       }
     }
     return base
-  }, [lines, file?.foldRanges, file?.annotation?.segments])
+  }, [lines, file?.foldRanges, baseSegments])
 
   const topLevelFoldStarts = useMemo(() => getTopLevelFoldStarts(foldRanges), [foldRanges])
 
   const enrichedSegments = useMemo(() => {
-    const rawSegs = file?.annotation?.segments
+    const rawSegs = baseSegments
     if (!rawSegs || rawSegs.length === 0) return []
     const enriched: CodeSegment[] = rawSegs.map((s) => ({ ...s }))
     if (symbolIndex) {
@@ -365,7 +382,7 @@ export function CodeReader({
       }
     }
     return enriched
-  }, [file?.annotation?.segments, symbolIndex, lines, foldRanges])
+  }, [baseSegments, symbolIndex, lines, foldRanges])
 
   const visibleLineSet = useMemo(() => {
     const set = new Set<number>()
@@ -716,8 +733,27 @@ export function CodeReader({
     setQaBySeg({})
     setMdMode('preview')
     setSearchOpen(false)
-    setSearchMatches({ activeLine: null, matchedLines: new Set() })
+    setRefreshMenuOpen(false)
+    setSearchMatches(EMPTY_SEARCH_MATCHES)
   }, [file?.path])
+
+  useEffect(() => {
+    if (!refreshMenuOpen) return
+    const onPointerDown = (e: globalThis.MouseEvent) => {
+      if (refreshMenuRef.current && !refreshMenuRef.current.contains(e.target as Node)) {
+        setRefreshMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRefreshMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [refreshMenuOpen])
 
   useEffect(() => {
     if (isMarkdown && statusKind === 'loading') {
@@ -876,12 +912,16 @@ export function CodeReader({
     )
   }
 
-  const pillText = statusText
-    ? statusText
-    : ann
-      ? formatUsage(ann, file.cached)
-      : `未分析 · ${file.totalLines} 行`
-  const pillClass = statusText ? statusKind : ann ? 'cached' : ''
+  const hasGuide = Boolean(ann?.summary || ann?.flow)
+  const totalCount =
+    ann?.totalCount ??
+    file.skeleton?.totalCount ??
+    enrichedSegments.filter((s) => s.pending).length
+  const completedCount = ann?.completedCount ?? 0
+  const isFullComplete =
+    Boolean(ann?.complete && ann?.overviewKind === 'full') ||
+    (hasGuide && totalCount === 0)
+  const modelDisabledHint = `请先准备本地模型 (ollama pull ${recommendedModel})`
 
   return (
     <main ref={readerRef} className={`reader is-file-view ${isDragging ? 'resizing' : ''}`}>
@@ -905,22 +945,174 @@ export function CodeReader({
               <div className="file-path" title={file.path}>
                 {file.path}
               </div>
+              <span className="file-line-meta">{file.totalLines} 行</span>
             </div>
             <div className="file-head-right">
-              <span className={`status-pill ${pillClass}`}>
-                <span>{pillText}</span>
-                {canCancel && onCancel && (
-                  <button
-                    type="button"
-                    className="pill-cancel-btn"
-                    title="停止解读当前文件"
-                    aria-label="停止解读"
-                    onClick={onCancel}
-                  >
-                    ×
-                  </button>
-                )}
-              </span>
+              {statusKind === 'error' && statusText && !isBusy && (
+                <span className="status-pill error" title={statusText}>
+                  <span>{statusText}</span>
+                </span>
+              )}
+
+              {isBusy ? (
+                <span className="status-pill loading">
+                  <span className="status-pulse-dot" aria-hidden="true" />
+                  <span>{statusText || '正在生成...'}</span>
+                  {canCancel && onCancel && (
+                    <button
+                      type="button"
+                      className="pill-pause-btn"
+                      title="暂停当前任务（已读完的段落均已保存）"
+                      onClick={onCancel}
+                    >
+                      暂停
+                    </button>
+                  )}
+                </span>
+              ) : (
+                <div className="file-actions">
+                  {!hasGuide && completedCount === 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="file-act-primary"
+                        disabled={!ollamaReady}
+                        title={!ollamaReady ? modelDisabledHint : '先看文件整体职责与主流程'}
+                        onClick={() => onRunGuide(false)}
+                      >
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4L8 1.8Z" fill="currentColor" />
+                        </svg>
+                        <span>文件导览</span>
+                      </button>
+                      {totalCount > 0 && (
+                        <button
+                          type="button"
+                          className="file-act-secondary"
+                          disabled={!ollamaReady}
+                          title={!ollamaReady ? modelDisabledHint : `逐段精读全部 ${totalCount} 个逻辑段落（支持随时暂停续读）`}
+                          onClick={() => onRunFull(false)}
+                        >
+                          <span>全文精读</span>
+                          <span className="act-count">{totalCount} 段</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {!isFullComplete && (hasGuide || completedCount > 0) && (
+                    <>
+                      {!hasGuide && (
+                        <button
+                          type="button"
+                          className="file-act-secondary"
+                          disabled={!ollamaReady}
+                          title={!ollamaReady ? modelDisabledHint : '生成文件整体职责与主流程导览'}
+                          onClick={() => onRunGuide(false)}
+                        >
+                          <span>文件导览</span>
+                        </button>
+                      )}
+                      {totalCount > 0 && (
+                        <button
+                          type="button"
+                          className="file-act-primary"
+                          disabled={!ollamaReady}
+                          title={
+                            !ollamaReady
+                              ? modelDisabledHint
+                              : completedCount > 0
+                                ? `从断点继续精读剩余 ${Math.max(0, totalCount - completedCount)} 段`
+                                : `逐段精读全部 ${totalCount} 段（支持随时暂停）`
+                          }
+                          onClick={() => onRunFull(false)}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4L8 1.8Z" fill="currentColor" />
+                          </svg>
+                          <span>
+                            {completedCount > 0
+                              ? `继续精读 (${completedCount}/${totalCount})`
+                              : `全文精读 · ${totalCount} 段`}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {isFullComplete && (
+                    <span
+                      className="status-pill cached"
+                      title={ann ? formatUsage(ann, file.cached) : '已完成全文精读'}
+                    >
+                      <span>✓ 全文已精读</span>
+                    </span>
+                  )}
+
+                  {(hasGuide || completedCount > 0) && (
+                    <div ref={refreshMenuRef} className="refresh-dropdown">
+                      <button
+                        type="button"
+                        className={`file-act-icon ${refreshMenuOpen ? 'is-open' : ''}`}
+                        disabled={!ollamaReady}
+                        title={
+                          !ollamaReady
+                            ? modelDisabledHint
+                            : completedCount > 0
+                              ? '刷新缓存 / 重新生成'
+                              : '重新生成文件导览'
+                        }
+                        aria-label="刷新缓存"
+                        onClick={() => {
+                          if (completedCount === 0) {
+                            onRunGuide(true)
+                          } else {
+                            setRefreshMenuOpen((v) => !v)
+                          }
+                        }}
+                      >
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path
+                            d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5V5.5H10.5"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </button>
+                      {refreshMenuOpen && (
+                        <div className="refresh-popover" role="menu">
+                          <button
+                            type="button"
+                            className="refresh-item"
+                            onClick={() => {
+                              setRefreshMenuOpen(false)
+                              onRunGuide(true)
+                            }}
+                          >
+                            <span className="refresh-item-title">↻ 刷新文件导览</span>
+                            <span className="refresh-item-desc">仅重算顶部导览，保留下方已读的 {completedCount} 段</span>
+                          </button>
+                          {totalCount > 0 && (
+                            <button
+                              type="button"
+                              className="refresh-item is-danger-tint"
+                              onClick={() => {
+                                setRefreshMenuOpen(false)
+                                onRunFull(true)
+                              }}
+                            >
+                              <span className="refresh-item-title">✦ 重新精读全文</span>
+                              <span className="refresh-item-desc">清空本文件旧缓存，从头精读全部 {totalCount} 段</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               {isMarkdown && (
                 <div className="reader-tools">
                   <button
@@ -1014,8 +1206,22 @@ export function CodeReader({
 
           {(ann?.summary || ann?.flow) && (
             <div className="file-overview">
+              <div className="reading-progress">
+                <span>
+                  {ann.overviewKind === 'quick' ? '文件导览' : '全文概览'}
+                  {totalCount > 0 && ` · 已精读 ${completedCount}/${totalCount} 段`}
+                </span>
+                <span className="reading-usage-meta">{formatUsage(ann, file.cached)}</span>
+              </div>
               {ann.summary && <div className="file-summary">{ann.summary}</div>}
               {ann.flow && <div className="file-flow">主流程：{ann.flow}</div>}
+              {Boolean(ann.guideEvidence?.length) && ann.overviewKind === 'quick' && (
+                <div className="guide-evidence">代表源码：{ann.guideEvidence?.map((item) => (
+                  <button type="button" key={item.startLine} className="tool-btn" onClick={() => scrollToLine(item.startLine, true)}>
+                    {item.symbol || '段落'} · L{item.startLine}
+                  </button>
+                ))}</div>
+              )}
             </div>
           )}
 
@@ -1127,12 +1333,15 @@ export function CodeReader({
                             : ''
 
                   const lineAccent = showNotes && hasNotes ? lineAccentByLine.get(lineNum) : undefined
+                  const lineRanges = searchMatches.rangesByLine.get(lineNum)
+                  const baseHtml = highlightedLines[i] ?? ''
+                  const rowHtml = lineRanges ? applySearchMarksToHtml(baseHtml, lineRanges) : baseHtml
 
                   rows.push(
                     <CodeLineRow
                       key={lineNum}
                       lineNum={lineNum}
-                      html={highlightedLines[i] ?? ''}
+                      html={rowHtml}
                       indentSpanCh={levelCount * indentGuides.unit}
                       canFold={canFoldLine}
                       isFolded={isLineFolded}
@@ -1168,6 +1377,9 @@ export function CodeReader({
                       <MarginaliaCard
                         key={item.segKey}
                         seg={item.seg}
+                        onAnalyzeSection={(force) => onAnalyzeSection(item.seg.startLine, force)}
+                        canAnalyzeSection={canAnalyzeSection}
+                        isAnalyzing={analyzingStartLine === item.seg.startLine}
                         segKey={item.segKey}
                         accentColor={item.accentColor}
                         codeFolded={item.codeFolded}

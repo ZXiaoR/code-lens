@@ -130,3 +130,66 @@ export function highlightCodeBlock(code: string, langHint?: string): string {
   }
   return escapeHtml(code)
 }
+
+export interface LineMatchRange {
+  startCol: number
+  endCol: number
+  active: boolean
+}
+
+/**
+ * Wraps character ranges `[startCol, endCol)` (UTF-16 offsets in raw line) with
+ * `<mark class="find-hit">` inside syntax-highlighted HTML without breaking nested tags or entities.
+ */
+export function applySearchMarksToHtml(html: string, ranges: LineMatchRange[]): string {
+  if (!html || ranges.length === 0) return html
+  let out = ''
+  let rawPos = 0
+  let rIdx = 0
+  let inMark = false
+  let markClass = ''
+
+  let i = 0
+  while (i < html.length) {
+    while (rIdx < ranges.length && rawPos >= ranges[rIdx].endCol) {
+      if (inMark) {
+        out += '</mark>'
+        inMark = false
+      }
+      rIdx++
+    }
+
+    if (html[i] === '<') {
+      const closeTag = html.indexOf('>', i)
+      const tagEnd = closeTag === -1 ? html.length : closeTag + 1
+      if (inMark) out += '</mark>'
+      out += html.slice(i, tagEnd)
+      if (inMark) out += `<mark class="${markClass}">`
+      i = tagEnd
+      continue
+    }
+
+    if (!inMark && rIdx < ranges.length && rawPos >= ranges[rIdx].startCol && rawPos < ranges[rIdx].endCol) {
+      markClass = ranges[rIdx].active ? 'find-hit is-current' : 'find-hit'
+      out += `<mark class="${markClass}">`
+      inMark = true
+    }
+
+    if (html[i] === '&') {
+      const semi = html.indexOf(';', i)
+      if (semi !== -1 && semi - i <= 10) {
+        out += html.slice(i, semi + 1)
+        i = semi + 1
+        rawPos += 1
+        continue
+      }
+    }
+
+    out += html[i]
+    i += 1
+    rawPos += 1
+  }
+
+  if (inMark) out += '</mark>'
+  return out
+}
