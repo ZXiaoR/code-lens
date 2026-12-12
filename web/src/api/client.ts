@@ -2,6 +2,8 @@ import type {
   ApiError,
   AtlasResponse,
   BrowseDirsResponse,
+  ClearCacheRequest,
+  ClearCacheResponse,
   AnalysisMode,
   AnalyzeStreamEvent,
   AnalyzeFileRequest,
@@ -9,6 +11,8 @@ import type {
   AskBlockRequest,
   AskBlockResponse,
   GenerateAtlasRequest,
+  ModuleGuideRequest,
+  ApiResponseMap,
   SwitchRepoRequest,
   SwitchRepoResponse,
   ResolveImportResponse,
@@ -50,6 +54,14 @@ export async function switchRepo(targetPath: string): Promise<SwitchRepoResponse
 
 export async function fetchTree(provider: string): Promise<TreeResponse> {
   return jsonOrThrow(await fetch(`/api/tree?provider=${encodeURIComponent(provider)}`))
+}
+
+export async function clearProjectCache(rootDir: string): Promise<ClearCacheResponse> {
+  return jsonOrThrow(await fetch('/api/cache/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rootDir } satisfies ClearCacheRequest),
+  }))
 }
 
 export async function fetchFile(relPath: string, provider: string): Promise<FileResponse> {
@@ -168,8 +180,8 @@ export async function savePrompts(cfg: PromptConfig): Promise<PromptsResponse> {
   )
 }
 
-export async function fetchAtlas(provider: string): Promise<AtlasResponse> {
-  return jsonOrThrow(await fetch(`/api/atlas?provider=${encodeURIComponent(provider)}`))
+export async function fetchAtlas(provider: string, includeTree = false): Promise<AtlasResponse> {
+  return jsonOrThrow(await fetch(`/api/atlas?provider=${encodeURIComponent(provider)}${includeTree ? '&includeTree=1' : ''}`))
 }
 
 export async function generateAtlas(provider: string, force = false, signal?: AbortSignal): Promise<AtlasResponse> {
@@ -181,6 +193,12 @@ export async function generateAtlas(provider: string, force = false, signal?: Ab
       signal,
     }),
   )
+}
+
+export async function generateModuleGuide(params: ModuleGuideRequest, signal?: AbortSignal): Promise<ApiResponseMap['/api/module-guide']> {
+  return jsonOrThrow(await fetch('/api/module-guide', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params), signal,
+  }))
 }
 
 export async function askAboutBlock(params: AskBlockRequest, signal?: AbortSignal): Promise<AskBlockResponse> {

@@ -92,7 +92,7 @@ async function loadGrammar(grammar: string): Promise<Parser.Language | null> {
 
 // Preload core programming languages (~25ms total) so synchronous callers & tests work out of the box
 await Promise.all(
-  ['typescript', 'tsx', 'javascript', 'go', 'python', 'rust'].map((g) => loadGrammar(g)),
+  ['typescript', 'tsx', 'javascript', 'go', 'python', 'rust', 'java', 'kotlin'].map((g) => loadGrammar(g)),
 )
 
 export function detectGrammarForPath(relPath = '') {

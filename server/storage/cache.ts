@@ -87,6 +87,61 @@ export function listCachedPaths(rootDir, provider) {
   return Object.keys(map)
 }
 
+/** Remove only results attributable to this repository, across providers and prompt versions. */
+export function clearProjectCache(rootDir: string, getRepoHash: () => string): number {
+  if (!fs.existsSync(CACHE_DIR)) return 0
+  if (!fs.lstatSync(CACHE_DIR).isDirectory()) throw new Error('缓存目录异常，未清理')
+  const index = readIndex()
+  const keys: string[] = []
+  const indexed = new Set<string>()
+  const shared = new Set<string>()
+  for (const [key, paths] of Object.entries(index)) {
+    const separator = key.lastIndexOf('::')
+    if (separator < 0 || !paths || typeof paths !== 'object') continue
+    const owned = key.slice(0, separator) === rootDir
+    if (owned) keys.push(key)
+    const provider = key.slice(separator + 2)
+    const names = owned ? indexed : shared
+    for (const hash of Object.values(paths)) {
+      if (typeof hash === 'string' && /^[a-f0-9]{16}$/.test(hash)) {
+        names.add(path.basename(cachePath(hash, provider)))
+        const legacy = legacyCachePath(hash, provider)
+        if (legacy) names.add(path.basename(legacy))
+      }
+    }
+  }
+
+  let removed = 0
+  let repoHash: string | undefined
+  for (const entry of fs.readdirSync(CACHE_DIR, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^(?:_module-[a-f0-9]{64}|(?:_atlas-[a-f0-9]{14}|[a-f0-9]{16})-.+)\.json$/.test(entry.name)) continue
+    const file = path.join(CACHE_DIR, entry.name)
+    let owner: unknown
+    try {
+      owner = JSON.parse(fs.readFileSync(file, 'utf8'))?.sourceRoot
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+    }
+    // Older guides only have the current snapshot hash. Never guess ownership of other snapshots.
+    if (owner) {
+      if (owner !== rootDir) continue
+    } else if (entry.name.startsWith('_atlas-')) {
+      repoHash ??= getRepoHash()
+      if (!entry.name.startsWith(`_atlas-${repoHash}-`)) continue
+    } else if (!indexed.has(entry.name) || shared.has(entry.name)) continue
+    fs.unlinkSync(file)
+    removed++
+  }
+  if (keys.length) {
+    for (const key of keys) delete index[key]
+    const temporary = INDEX_PATH + '.' + crypto.randomUUID() + '.tmp'
+    fs.writeFileSync(temporary, JSON.stringify(index, null, 2), 'utf8')
+    fs.renameSync(temporary, INDEX_PATH)
+  }
+
+  return removed
+}
+
 export function appendUsageLog(entry) {
   fs.mkdirSync(CACHE_DIR, { recursive: true })
   fs.appendFileSync(USAGE_LOG_PATH, `${JSON.stringify(entry)}\n`, 'utf-8')

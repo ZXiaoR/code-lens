@@ -13,13 +13,19 @@ export function readAtlasCache(repoHash, model): RepoAtlasData | null {
   try {
     const p = atlasCachePath(repoHash, model)
     if (!fs.existsSync(p)) return null
-    return JSON.parse(fs.readFileSync(p, 'utf-8'))
+    const { tagline, architectureFlow, partial, collaborations, modules, groupRoles, provider, elapsedMs, usage, generatedAt, prompt } =
+      JSON.parse(fs.readFileSync(p, 'utf-8'))
+    if (partial || provider !== model || typeof tagline !== 'string' || typeof architectureFlow !== 'string'
+      || !Array.isArray(collaborations) || !Array.isArray(modules)) return null
+    // Return only public fields, including when reusing an older cache file.
+    return { tagline, architectureFlow, collaborations, modules, ...(groupRoles !== undefined && { groupRoles }),
+      provider, elapsedMs, usage, generatedAt, prompt }
   } catch {
     return null
   }
 }
 
-export function writeAtlasCache(repoHash, model, data) {
+export function writeAtlasCache(repoHash: string, model: string, data: RepoAtlasData, sourceRoot: string) {
   fs.mkdirSync(CACHE_DIR, { recursive: true })
-  fs.writeFileSync(atlasCachePath(repoHash, model), JSON.stringify(data, null, 2), 'utf-8')
+  fs.writeFileSync(atlasCachePath(repoHash, model), JSON.stringify({ ...data, sourceRoot }, null, 2), 'utf-8')
 }

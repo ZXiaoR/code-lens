@@ -23,7 +23,6 @@ export interface LayoutNode {
   id: string
   label: string
   sublabel: string
-  focal: boolean
   layerIdx: number
   colIdx: number
   x: number
@@ -44,6 +43,9 @@ export interface LayoutEdgeLabel {
 
 export interface LayoutEdge {
   key: string
+  from: string
+  to: string
+  title: string
   isLine: boolean
   x1?: number
   y1?: number
@@ -51,7 +53,6 @@ export interface LayoutEdge {
   y2?: number
   d?: string
   dashed: boolean
-  accent: boolean
   label?: LayoutEdgeLabel
 }
 
@@ -170,19 +171,68 @@ function rectsOverlap(
   )
 }
 
-export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLayout {
+// Non-overlapping intervals can share the same horizontal or vertical lane.
+type Lanes = [number, number][][]
+function reserveLane(lanes: Lanes, start: number, end: number) {
+  let index = lanes.findIndex(lane => lane.every(([a, b]) => b < start || a > end))
+  if (index < 0) index = lanes.push([]) - 1
+  lanes[index].push([start, end])
+  return index
+}
+
+// Keep independent applications in a consistent left-to-right order at every depth.
+function componentOrder(diagram: DiagramInput) {
+  const neighbors = new Map(diagram.layers.flatMap(l => l.nodes.map(n => [n.id, [] as string[]] as const)))
+  for (const { from, to } of diagram.edges) {
+    if (!neighbors.has(from) || !neighbors.has(to)) continue
+    neighbors.get(from)!.push(to)
+    neighbors.get(to)!.push(from)
+  }
+  const order = new Map<string, number>()
+  for (const id of neighbors.keys()) {
+    if (order.has(id)) continue
+    const rank = order.size
+    const queue = new Set([id])
+    for (const node of queue) {
+      order.set(node, rank)
+      for (const next of neighbors.get(node)!) queue.add(next)
+    }
+  }
+  return order
+}
+
+export function computeArchitectureLayout(diagram: DiagramInput, columns: 3 | 5 = 5): ComputedArchLayout {
   const NODE_H = 64
-  const NODE_GAP_X = 36
+  const order = componentOrder(diagram)
+  // A visual row is a routing surface, not another dependency depth.
+  const rows = diagram.layers.flatMap(layer => {
+    const nodes = [...layer.nodes].sort((a, b) => order.get(a.id)! - order.get(b.id)!)
+    const count = Math.ceil(nodes.length / columns)
+    return Array.from({ length: count }, (_, i) => ({
+      name: layer.name, continuation: i > 0,
+      nodes: nodes.slice(Math.ceil(i * nodes.length / count), Math.ceil((i + 1) * nodes.length / count)),
+    }))
+  })
+  // Reserve horizontal space only in the gap used by a lateral edge.
+  const positions = new Map(rows.flatMap((l, row) => l.nodes.map((n, col) => [n.id, { row, col }] as const)))
+  const gaps = rows.map(row => row.nodes.map(() => 32))
+  for (const edge of diagram.edges) {
+    const a = positions.get(edge.from)
+    const b = positions.get(edge.to)
+    if (a && b && a.row === b.row && Math.abs(a.col - b.col) === 1 && edge.label) {
+      const col = Math.min(a.col, b.col)
+      gaps[a.row][col] = Math.max(gaps[a.row][col], snapUp4(measureTextPx(edge.label, 11.5) + 32))
+    }
+  }
   const ZONE_PAD_X = 32
   const ZONE_TOP_PAD = 40
   const ZONE_BOT_PAD = 24
-  const ZONE_H = ZONE_TOP_PAD + NODE_H + ZONE_BOT_PAD // 128
-  const MARGIN_X = 48
-  const MARGIN_TOP = 36
-  const MARGIN_BOT = 36
+  const MARGIN_X = 24
+  const MARGIN_TOP = 20
+  const MARGIN_BOT = 20
 
   // 1. Measure node widths on a 4px grid
-  const measuredLayers = diagram.layers.map((layer, lIdx) => {
+  const measuredLayers = rows.map((layer, lIdx) => {
     const nodes = layer.nodes.map((n, cIdx) => {
       const sub = (n.sublabel || '').trim()
       const labelW = measureTextPx(n.label, 13, false)
@@ -192,7 +242,6 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
         id: n.id,
         label: n.label,
         sublabel: sub,
-        focal: Boolean(n.focal),
         layerIdx: lIdx,
         colIdx: cIdx,
         w,
@@ -201,14 +250,13 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
         y: 0,
       }
     })
-    const rowW =
-      nodes.reduce((sum, item) => sum + item.w, 0) + Math.max(0, nodes.length - 1) * NODE_GAP_X
-    return { name: layer.name, nodes, rowW }
+    const rowW = nodes.reduce((sum, item, i) => sum + item.w + (i ? gaps[lIdx][i - 1] : 0), 0)
+    return { ...layer, nodes, rowW, gaps: gaps[lIdx] }
   })
 
   const maxRowW = measuredLayers.reduce((m, l) => Math.max(m, l.rowW), 0)
   const zoneW = snapUp4(Math.max(680, maxRowW + ZONE_PAD_X * 2))
-  const zoneX = MARGIN_X
+  let zoneX = MARGIN_X
 
   // Position nodes horizontally inside each layer (4px grid)
   const nodeMap = new Map<string, LayoutNode>()
@@ -216,7 +264,7 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
     let curX = snap4(zoneX + (zoneW - layer.rowW) / 2)
     for (const n of layer.nodes) {
       n.x = curX
-      curX += n.w + NODE_GAP_X
+      curX += n.w + layer.gaps[n.colIdx]
       nodeMap.set(n.id, n)
     }
   }
@@ -239,10 +287,13 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
     srcLane?: number
     dstLane?: number
     bypassIdx?: number
+    left?: boolean
   }
 
-  const channelLaneCounts = new Array<number>(measuredLayers.length).fill(0)
-  let bypassCount = 0
+  const channels = measuredLayers.map((): Lanes => [])
+  // A lane can be reused by disjoint spans, including their entry/exit channels.
+  const leftLanes: Lanes = []
+  const rightLanes: Lanes = []
   const plans: EdgePlan[] = []
 
   for (const e of validEdges) {
@@ -250,29 +301,21 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
     const dst = nodeMap.get(e.to)!
     const dLayer = dst.layerIdx - src.layerIdx
 
-    if (dLayer === 1) {
-      const ch = src.layerIdx
-      const lane = channelLaneCounts[ch]++
-      plans.push({ raw: e, src, dst, kind: 'adjDown', srcChannel: ch, srcLane: lane })
-    } else if (dLayer === -1) {
-      const ch = dst.layerIdx
-      const lane = channelLaneCounts[ch]++
-      plans.push({ raw: e, src, dst, kind: 'adjUp', srcChannel: ch, srcLane: lane })
-    } else if (dLayer === 0) {
-      if (Math.abs(dst.colIdx - src.colIdx) === 1) {
-        plans.push({ raw: e, src, dst, kind: 'sameAdj' })
-      } else {
-        const ch = src.layerIdx
-        const lane = channelLaneCounts[ch]++
-        plans.push({ raw: e, src, dst, kind: 'sameSkip', srcChannel: ch, srcLane: lane })
-      }
+    if (dLayer === 0 && Math.abs(dst.colIdx - src.colIdx) === 1) {
+      plans.push({ raw: e, src, dst, kind: 'sameAdj' })
+    } else if (Math.abs(dLayer) <= 1) {
+      const ch = Math.min(src.layerIdx, dst.layerIdx)
+      const lane = reserveLane(channels[ch], Math.min(src.x, dst.x), Math.max(src.x + src.w, dst.x + dst.w))
+      const kind = dLayer === 0 ? 'sameSkip' : dLayer > 0 ? 'adjDown' : 'adjUp'
+      plans.push({ raw: e, src, dst, kind, srcChannel: ch, srcLane: lane })
     } else {
-      // Skip 2+ layers: route via dedicated right-margin bypass lane so we NEVER cross behind intermediate nodes
-      const srcCh = src.layerIdx
-      const dstCh = Math.max(0, dst.layerIdx - 1)
-      const sLane = channelLaneCounts[srcCh]++
-      const dLane = dstCh === srcCh ? sLane : channelLaneCounts[dstCh]++
-      const bIdx = bypassCount++
+      const srcCh = dLayer > 0 ? src.layerIdx : src.layerIdx - 1
+      const dstCh = dLayer > 0 ? dst.layerIdx - 1 : dst.layerIdx
+      const left = src.x + src.w / 2 + dst.x + dst.w / 2 < zoneX * 2 + zoneW
+      const laneToSide = (ch: number, node: LayoutNode) => left
+        ? reserveLane(channels[ch], 0, node.x + node.w)
+        : reserveLane(channels[ch], node.x, Infinity)
+      const bIdx = reserveLane(left ? leftLanes : rightLanes, Math.min(srcCh, dstCh), Math.max(srcCh, dstCh))
       plans.push({
         raw: e,
         src,
@@ -280,34 +323,41 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
         kind: 'skip',
         srcChannel: srcCh,
         dstChannel: dstCh,
-        srcLane: sLane,
-        dstLane: dLane,
+        srcLane: laneToSide(srcCh, src),
+        dstLane: laneToSide(dstCh, dst),
         bypassIdx: bIdx,
+        left,
       })
     }
   }
 
   // 3. Assign Y coordinates to zones, nodes, and channels
   const channelTops: number[] = []
-  const channelHeights: number[] = []
   const zones: LayoutZone[] = []
+  const leftExtra = leftLanes.length * 20
+  zoneX += leftExtra
 
   let curY = MARGIN_TOP
   for (let lIdx = 0; lIdx < measuredLayers.length; lIdx++) {
     const layer = measuredLayers[lIdx]
     const zY = curY
-    const nodeY = zY + ZONE_TOP_PAD
+    const nodeY = zY + (layer.continuation ? 0 : ZONE_TOP_PAD)
     for (const n of layer.nodes) {
+      n.x += leftExtra
       n.y = nodeY
     }
 
+    curY = nodeY + NODE_H + ZONE_BOT_PAD
     const eyebrowW = snapUp4(measureTextPx(layer.name, 12, false) + 20)
-    zones.push({
+    if (layer.continuation) {
+      const zone = zones[zones.length - 1]
+      zone.h = curY - zone.y
+    } else zones.push({
       name: layer.name,
       x: zoneX,
       y: zY,
       w: zoneW,
-      h: ZONE_H,
+      h: curY - zY,
       labelMaskX: zoneX + 16,
       labelMaskY: zY + 8,
       labelMaskW: eyebrowW,
@@ -316,21 +366,18 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
       labelY: zY + 20,
     })
 
-    curY += ZONE_H
-    const lanes = channelLaneCounts[lIdx]
+    const lanes = channels[lIdx].length
     const isLast = lIdx === measuredLayers.length - 1
     const chH = isLast
       ? lanes > 0
         ? snapUp4(32 + lanes * 24)
         : 0
-      : snapUp4(Math.max(68, 36 + lanes * 24))
+      : snapUp4(Math.max(measuredLayers[lIdx + 1].continuation ? 12 : 48, (lanes ? 32 : 0) + lanes * 24))
     channelTops.push(curY)
-    channelHeights.push(chH)
     curY += chH
   }
 
-  const bypassBaseX = zoneX + zoneW + 32
-  const rightExtra = bypassCount > 0 ? 32 + bypassCount * 20 + 24 : 0
+  const rightExtra = rightLanes.length * 20
   const totalWidth = snapUp4(zoneX + zoneW + MARGIN_X + rightExtra)
   const totalHeight = snapUp4(curY + MARGIN_BOT)
 
@@ -368,35 +415,32 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
       pushPort(botPorts, p.src.id, { planIdx: idx, role: 'src', sortKey: dstCenter })
       pushPort(botPorts, p.dst.id, { planIdx: idx, role: 'dst', sortKey: srcCenter })
     } else {
-      // skip 2+ layers: exit bottom of src, enter top of dst via right bypass
-      pushPort(botPorts, p.src.id, { planIdx: idx, role: 'src', sortKey: 99999 + (p.bypassIdx || 0) })
-      pushPort(topPorts, p.dst.id, { planIdx: idx, role: 'dst', sortKey: 99999 + (p.bypassIdx || 0) })
+      const down = p.src.layerIdx < p.dst.layerIdx
+      const sortKey = (p.left ? -1 : 1) * (99999 + p.bypassIdx!)
+      pushPort(down ? botPorts : topPorts, p.src.id, { planIdx: idx, role: 'src', sortKey })
+      pushPort(down ? topPorts : botPorts, p.dst.id, { planIdx: idx, role: 'dst', sortKey })
     }
   })
 
   const srcCoord = new Array<[number, number]>(plans.length)
   const dstCoord = new Array<[number, number]>(plans.length)
-  const channelUsedX = new Map<number, number[]>()
+  const channelUsedX = channels.map(() => new Set<number>())
 
   const claimChannelX = (ch: number, preferredX: number, minX: number, maxX: number): number => {
-    const used = channelUsedX.get(ch) || []
-    let cand = preferredX
-    const conflicts = (x: number) => used.some((u) => Math.abs(u - x) < 12)
-    if (conflicts(cand)) {
-      for (let delta = 12; delta <= 64; delta += 4) {
-        if (cand + delta <= maxX && !conflicts(cand + delta)) {
-          cand = cand + delta
-          break
-        }
-        if (cand - delta >= minX && !conflicts(cand - delta)) {
-          cand = cand - delta
-          break
+    const used = channelUsedX[ch]
+    // Search the entire face on the 4px grid before reducing port spacing.
+    for (const spacing of [12, 8, 4]) {
+      for (let delta = 0; delta <= maxX - minX; delta += 4) {
+        for (const x of [preferredX + delta, preferredX - delta]) {
+          if (x < minX || x > maxX || used.has(x)) continue
+          if (spacing >= 8 && (used.has(x - 4) || used.has(x + 4))) continue
+          if (spacing === 12 && (used.has(x - 8) || used.has(x + 8))) continue
+          used.add(x)
+          return x
         }
       }
     }
-    used.push(cand)
-    channelUsedX.set(ch, used)
-    return cand
+    return preferredX
   }
 
   const assignHorizEdgePorts = (map: Map<string, PortReq[]>, isTop: boolean) => {
@@ -425,7 +469,7 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
       const span = Math.max(16, node.h - cornerMargin * 2)
       const x = isLeft ? node.x : node.x + node.w
       list.forEach((req, i) => {
-        const py = snap4(node.y + cornerMargin + (span * (i + 1)) / (list.length + 1))
+        const py = snap4(node.y + (list.length === 2 ? 24 + i * 28 : cornerMargin + (span * (i + 1)) / (list.length + 1)))
         if (req.role === 'src') srcCoord[req.planIdx] = [x, py]
         else dstCoord[req.planIdx] = [x, py]
       })
@@ -448,8 +492,7 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
   plans.forEach((p, idx) => {
     const [x1, y1] = srcCoord[idx]
     const [x2, y2] = dstCoord[idx]
-    const dashed = Boolean(p.raw.dashed) || p.kind === 'adjUp'
-    const accent = !dashed && (p.src.focal || p.dst.focal) && p.kind === 'adjDown'
+    const dashed = Boolean(p.raw.dashed)
 
     let pts: [number, number][]
     let labelAnchor: { mode: 'aboveHoriz' | 'besideVert'; cx: number; y: number } | null = null
@@ -500,8 +543,8 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
       ]
       labelAnchor = { mode: 'aboveHoriz', cx: (x1 + x2) / 2, y: ly }
     } else {
-      // skip 2+ layers via right outer bypass
-      const bx = snap4(bypassBaseX + (p.bypassIdx || 0) * 20)
+      const margin = 24 + p.bypassIdx! * 20
+      const bx = p.left ? zoneX - margin : zoneX + zoneW + margin
       const ly1 = laneYOf(p.srcChannel!, p.srcLane!)
       const ly2 = laneYOf(p.dstChannel!, p.dstLane!)
       pts = [
@@ -512,7 +555,11 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
         [x2, ly2],
         [x2, y2],
       ]
-      labelAnchor = { mode: 'besideVert', cx: bx, y: (ly1 + ly2) / 2 }
+      // Long margins carry several parallel lines. Prefer a horizontal run.
+      const [x, y] = Math.abs(x1 - bx) >= Math.abs(x2 - bx) ? [x1, ly1] : [x2, ly2]
+      labelAnchor = Math.abs(x - bx) > measureTextPx(p.raw.label || '', 11.5) + 36
+        ? { mode: 'aboveHoriz', cx: (x + bx) / 2, y }
+        : { mode: 'besideVert', cx: bx, y: (ly1 + ly2) / 2 }
     }
 
     const simplified = simplifyOrthogonal(pts)
@@ -520,38 +567,45 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
 
     let edgeLabel: LayoutEdgeLabel | undefined
     const labelText = (p.raw.label || '').trim()
-    if (labelText && labelAnchor) {
+    if (labelText) {
       const maskW = snapUp4(measureTextPx(labelText, 11.5, false) + 16)
       const maskH = 16
-      // Mandatory 6-8px visible gap from connector stroke (primitives-core.md Rule 2)
-      const maskX =
-        labelAnchor.mode === 'aboveHoriz'
-          ? snap4(labelAnchor.cx - maskW / 2)
-          : snap4(labelAnchor.cx + 8)
-      const maskY =
-        labelAnchor.mode === 'aboveHoriz'
-          ? labelAnchor.y - 6 - maskH
-          : snap4(labelAnchor.y - maskH / 2)
-
-      const candidateRect = { x: maskX, y: maskY, w: maskW, h: maskH }
-      const hitsNode = allNodes.some((n) => rectsOverlap(candidateRect, n, 4))
-      const hitsMask = placedMasks.some((m) => rectsOverlap(candidateRect, m, 4))
-
-      if (!hitsNode && !hitsMask) {
-        placedMasks.push(candidateRect)
-        edgeLabel = {
-          text: labelText,
-          maskX,
-          maskY,
-          maskW,
-          maskH,
-          textX: maskX + maskW / 2,
-          textY: maskY + 12,
+      // Try the preferred segment first, then other points on this same edge.
+      // Do not let a displaced count obscure a node or another count.
+      const tryLabel = (x: number, y: number) => {
+        const maskX = snap4(x)
+        const maskY = snap4(y)
+        const rect = { x: maskX, y: maskY, w: maskW, h: maskH }
+        if (maskX < 4 || maskY < 4 || maskY + maskH > totalHeight - 4) return
+        if (allNodes.some(n => rectsOverlap(rect, n, 4)) || placedMasks.some(m => rectsOverlap(rect, m, 4))) return
+        if (zones.some(z => rectsOverlap(rect, { x: z.labelMaskX, y: z.labelMaskY, w: z.labelMaskW, h: z.labelMaskH }))) return
+        placedMasks.push(rect)
+        edgeLabel = { text: labelText, maskX, maskY, maskW, maskH, textX: maskX + maskW / 2, textY: maskY + 12 }
+      }
+      if (labelAnchor?.mode === 'aboveHoriz') tryLabel(labelAnchor.cx - maskW / 2, labelAnchor.y - 6 - maskH)
+      else if (labelAnchor) tryLabel(labelAnchor.cx + 8, labelAnchor.y - maskH / 2)
+      for (let i = 1; !edgeLabel && i < simplified.length; i++) {
+        const [ax, ay] = simplified[i - 1]
+        const [bx, by] = simplified[i]
+        for (const fraction of [0.5, 0.25, 0.75]) {
+          const x = ax + (bx - ax) * fraction
+          const y = ay + (by - ay) * fraction
+          if (ax === bx && Math.min(Math.abs(y - ay), Math.abs(y - by)) >= 12) {
+            tryLabel(x + 8, y - maskH / 2)
+            if (!edgeLabel) tryLabel(x - maskW - 8, y - maskH / 2)
+          } else if (ay === by && Math.min(Math.abs(x - ax), Math.abs(x - bx)) >= maskW / 2) {
+            tryLabel(x - maskW / 2, y - 6 - maskH)
+            if (!edgeLabel) tryLabel(x - maskW / 2, y + 8)
+          }
+          if (edgeLabel) break
         }
       }
     }
 
     edges.push({
+      from: p.src.id,
+      to: p.dst.id,
+      title: [p.src.label + ' → ' + p.dst.label, labelText].filter(Boolean).join(' · '),
       key: `${p.src.id}->${p.dst.id}-${idx}`,
       isLine,
       x1: isLine ? simplified[0][0] : undefined,
@@ -560,13 +614,13 @@ export function computeArchitectureLayout(diagram: DiagramInput): ComputedArchLa
       y2: isLine ? simplified[1][1] : undefined,
       d: isLine ? undefined : buildRoundedOrthogonalPath(simplified, 8),
       dashed,
-      accent,
       label: edgeLabel,
     })
   })
 
   return {
-    width: totalWidth,
+    // A long type-only label may extend past the last bypass lane.
+    width: placedMasks.reduce((w, mask) => Math.max(w, mask.x + mask.w + 16), totalWidth),
     height: totalHeight,
     zones,
     nodes: allNodes,

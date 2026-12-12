@@ -171,23 +171,70 @@ export interface PromptsResponse {
   isCustom: boolean
 }
 
+export interface RepoStaticModule {
+  name: string
+  /** Stable diagram/card identity. paths lists the actual directory or file roots. */
+  path: string
+  paths?: string[]
+  role: string
+  codeCount: number
+  deps: string[]
+  keyFiles: string[]
+}
+
+export type ReferenceKind = 'import' | 'type_import' | 're_export' | 'dynamic_import' | 'require' | 'module'
+
+export interface ReferenceExample {
+  from: string
+  line: number
+  to: string
+  target: 'file' | 'package'
+  kind: ReferenceKind
+}
+
+export interface RepoModuleEdge {
+  from: string
+  to: string
+  /** Distinct source-file / target pairs, independent of repeated import statements. */
+  count: number
+  kinds: ReferenceKind[]
+  examples: ReferenceExample[]
+}
+
+/** A partition of the modules in one directory. IDs are local to this level. */
+export interface ArchitectureLevel {
+  directories: RepoDiagram | null
+  /** Dense levels are navigated one neighbourhood at a time. Never lay this out in full. */
+  neighborhood?: RepoDiagram
+  groups: { path: string; members: string[]; children?: ArchitectureLevel }[]
+}
+
 export interface RepoStaticInfo {
   repoName: string
   repoHash: string
   totalFiles: number
   totalCodeFiles: number
+  /** Counts source files, not relationships. Tests remain visible in the file tree. */
+  importScan?: { scanned: number; tests: number; unsupported: number; oversized: number; unreadable: number }
+  referenceStats?: { fileEdges: number; packageEdges: number; unmatched: number }
   stack: string[]
+  summary?: string
+  architectureFlow?: string
+  staticDiagram?: RepoDiagram | null
+  /** Large repositories keep their full module graph. Directory IDs only address groups. */
+  architectureOverview?: ArchitectureLevel
+  coreModules?: RepoStaticModule[]
   modules: { name: string; fileCount: number; codeCount: number; sampleFiles: string[] }[]
-  entrypoints: { path: string; outboundCount: number }[]
+  entrypoints: { path: string; outboundCount: number; hint?: string }[]
   topHubs: { path: string; inboundCount: number }[]
-  moduleEdges: { from: string; to: string; count: number }[]
+  moduleEdges: RepoModuleEdge[]
   subPackages: { dir: string; pkgName: string; description: string; internalDeps: string[] }[]
 }
 
 export interface RepoDiagram {
   layers: {
     name: string
-    nodes: { id: string; label: string; sublabel?: string; focal?: boolean }[]
+    nodes: { id: string; label: string; sublabel?: string; focal?: boolean; moduleId?: string }[]
   }[]
   edges: { from: string; to: string; label?: string; dashed?: boolean }[]
 }
@@ -195,9 +242,24 @@ export interface RepoDiagram {
 export interface RepoAtlasData {
   tagline: string
   architectureFlow: string
+  /** Directory guides leave modules empty. Leaf cards still use staticInfo.coreModules. */
+  groupRoles?: { path: string; role: string }[]
   diagram?: RepoDiagram | null
-  modules: { name: string; role: string; keyFiles: string[] }[]
-  readingPath: { title: string; path: string; focus: string }[]
+  partial?: boolean
+  collaborations?: { from: string; to: string; reason: string; example: ReferenceExample }[]
+  modules: {
+    id?: string
+    path?: string
+    paths?: string[]
+    name: string
+    role: string
+    input?: string
+    output?: string
+    staticFallback?: boolean
+    entryReason?: string
+    evidence?: { file: string; line: number }
+    keyFiles: string[]
+  }[]
   provider: string
   elapsedMs?: number
   usage?: TokenUsage
@@ -205,8 +267,37 @@ export interface RepoAtlasData {
   prompt?: string
 }
 
+export interface ModuleGuide {
+  path: string
+  provider: string
+  generatedAt: string
+  elapsedMs: number
+  usage: TokenUsage
+  role: string
+  input: string
+  output: string
+  implementations: { file: string; line: number; reason: string }[]
+  relations: {
+    direction: 'internal' | 'incoming' | 'outgoing'
+    example: ReferenceExample
+    /** Static import fact. Only the separate purpose label is model-generated. */
+    reason: string
+    purpose?: string
+  }[]
+}
+
+export interface ModuleGuideRequest {
+  repoHash: string
+  path: string
+  provider: string
+  force?: boolean
+}
+
 export interface AtlasResponse {
   staticInfo: RepoStaticInfo
+  moduleGuides?: ModuleGuide[]
+  /** GET with includeTree=1 shares the same repository snapshot with the sidebar. */
+  fileTree?: TreeResponse
   atlas: RepoAtlasData | null
   cached: boolean
 }
@@ -226,6 +317,8 @@ export type AnalyzeStreamEvent = AnalysisEvent
 export interface SwitchRepoRequest { path: string }
 export interface SwitchRepoResponse { rootDir: string; repoName: string; recentRepos: RecentRepoItem[] }
 export interface GenerateAtlasRequest { provider?: string; force?: boolean }
+export interface ClearCacheRequest { rootDir: string }
+export interface ClearCacheResponse { removed: number }
 export interface ResolveImportRequest { from: string; spec: string; symbol?: string }
 export interface ResolveImportResponse { path: string; symbol?: string }
 export interface AskBlockRequest {
@@ -253,6 +346,8 @@ export interface ApiResponseMap {
   '/api/usage': UsageResponse
   '/api/prompts': PromptsResponse
   '/api/atlas': AtlasResponse
+  '/api/module-guide': { guide: ModuleGuide; cached: boolean }
+  '/api/cache/clear': ClearCacheResponse
   '/api/ask': AskBlockResponse
 }
 
@@ -261,6 +356,8 @@ export interface ApiRequestMap {
   '/api/analyze-stream': AnalyzeFileRequest
   '/api/switch-repo': SwitchRepoRequest
   '/api/atlas': GenerateAtlasRequest
+  '/api/module-guide': ModuleGuideRequest
+  '/api/cache/clear': ClearCacheRequest
   '/api/ask': AskBlockRequest
   '/api/prompts': PromptConfig
 }

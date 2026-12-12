@@ -19,7 +19,7 @@ export interface CodeReaderProps {
   onGoBack: () => void
   onClickImport: (spec: string) => void
   onClickSymbol: (spec: string, symbol: string) => void
-  jumpTarget?: { symbol: string; seq: number } | null
+  jumpTarget?: { symbol?: string; line?: number; seq: number } | null
   onAddTokens: (tokens: number) => void
 }
 

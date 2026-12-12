@@ -76,7 +76,7 @@ export function TopBar({
         <button
           type="button"
           className={`repo-name-btn ${isHome ? 'is-active' : ''}`}
-          title="返回全局导览与精读路线"
+          title="返回项目首页"
           onClick={onGoHome}
         >
           {repoName || '...'}

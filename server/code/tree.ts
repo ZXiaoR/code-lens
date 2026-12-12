@@ -1,6 +1,7 @@
 import type { TreeNode } from '../../shared/api.js'
 import fs from 'node:fs'
 import path from 'node:path'
+import { parseConfigJson } from './config-json.js'
 
 const IGNORE_DIRS = new Set([
   '.git', 'node_modules', 'dist', 'build', '.next', '.nuxt', '.turbo',
@@ -22,8 +23,39 @@ export function resolveSafePath(rootDir, relPath) {
   return full
 }
 
-export function scanTree(rootDir: string, dir = rootDir, relBase = '', depth = 0): TreeNode[] {
-  if (depth > 8) return []
+// Names such as vendor and out can also be ordinary application modules.
+// Prune at the package boundary only when the toolchain leaves evidence.
+function generatedDirectory(dir: string, relBase: string, name: string, siblings: fs.Dirent[]): boolean {
+  const hasFile = (...names: string[]) => siblings.some(e => e.isFile() && names.includes(e.name))
+  const marker = (file: string) => {
+    try { return fs.lstatSync(file).isFile() } catch { return false }
+  }
+  if (name === 'vendor') {
+    if (hasFile('go.mod', 'go.work', 'composer.json', 'composer.lock') || marker(path.join(dir, name, 'modules.txt'))) return true
+    // Embedded web assets sometimes ship without a package manager. Keep mixed trees.
+    try {
+      const assets = fs.readdirSync(path.join(dir, name), { withFileTypes: true })
+      return assets.length > 0 && assets.every(e => e.isFile() && /\.min\.(?:[cm]?js|css)$/i.test(e.name))
+    } catch { return false }
+  }
+  if (name === 'Pods') return hasFile('Podfile', 'Podfile.lock') || marker(path.join(dir, name, 'Manifest.lock'))
+  if (name === 'bundle' && path.posix.basename(relBase) === 'vendor') {
+    return marker(path.join(dir, '..', 'Gemfile'))
+  }
+  if (name !== 'out') return false
+  return siblings.some(entry => {
+    if (!entry.isFile() || !/^(?:tsconfig|jsconfig)(?:\..+)?\.json$/i.test(entry.name)) return false
+    try {
+      const config = path.join(dir, entry.name)
+      const stat = fs.lstatSync(config)
+      if (!stat.isFile() || stat.size > 160 * 1024) return false
+      const output = parseConfigJson(fs.readFileSync(config, 'utf8'))?.compilerOptions?.outDir
+      return typeof output === 'string' && path.resolve(dir, output) === path.join(dir, name)
+    } catch { return false }
+  })
+}
+
+export function scanTree(rootDir: string, dir = rootDir, relBase = ''): TreeNode[] {
   let entries
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -38,8 +70,8 @@ export function scanTree(rootDir: string, dir = rootDir, relBase = '', depth = 0
     const relPath = relBase ? `${relBase}/${ent.name}` : ent.name
     const fullPath = path.join(dir, ent.name)
     if (ent.isDirectory()) {
-      if (IGNORE_DIRS.has(ent.name)) continue
-      const children = scanTree(rootDir, fullPath, relPath, depth + 1)
+      if (IGNORE_DIRS.has(ent.name) || generatedDirectory(dir, relBase, ent.name, entries)) continue
+      const children = scanTree(rootDir, fullPath, relPath)
       if (children.length > 0) {
         dirs.push({ name: ent.name, path: relPath, type: 'dir', children })
       }
@@ -195,7 +227,7 @@ export function resolveImportTarget(rootDir, fromRelPath, spec) {
     return null
   }
 
-  const exts = ['', '.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.json', '.py', '.go', '.rs', '.md', '.mdx']
+  const exts = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.py', '.go', '.rs', '.md', '.mdx']
   const indexExts = ['index.ts', 'index.tsx', 'index.js', 'index.jsx', 'index.mjs', '__init__.py', 'mod.rs', 'README.md']
 
   for (const base of bases) {

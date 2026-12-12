@@ -39,6 +39,7 @@ export function CodeReader({
 }: CodeReaderProps) {
   const readerRef = useRef<HTMLElement>(null)
   const mdRef = useRef<HTMLElement>(null)
+  const handledJumpSeq = useRef<number | null>(null)
   const [showNotes, setShowNotes] = useState(true)
   const { noteWidth, isDragging, startResize } = useReaderResize()
   const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null)
@@ -174,6 +175,7 @@ export function CodeReader({
 
   useEffect(() => {
     if (mdRef.current) mdRef.current.scrollTop = 0
+    handledJumpSeq.current = null
     setHighlightRange(null)
     setHoveredCardKey(null)
     setCodeHoveredSegKey(null)
@@ -190,13 +192,21 @@ export function CodeReader({
     }
   }, [isMarkdown, statusKind])
 
+  // Streaming annotations rebuild fold ranges and scrollToLine. Apply each file jump only once.
   useEffect(() => {
-    if (!jumpTarget || !symbolIndex) return
-    const targetLine = symbolIndex.localDefs.get(jumpTarget.symbol)
-    if (targetLine) {
+    if (!jumpTarget || handledJumpSeq.current === jumpTarget.seq) return
+    const targetLine = jumpTarget.line ?? (jumpTarget.symbol ? symbolIndex?.localDefs.get(jumpTarget.symbol) : undefined)
+    if (targetLine && targetLine > 0 && targetLine <= lines.length) {
+      handledJumpSeq.current = jumpTarget.seq
       scrollToLine(targetLine)
+      const card = visibleCards.find(c => targetLine >= c.seg.startLine && targetLine <= c.seg.endLine)
+      if (card) {
+        setShowNotes(true)
+        setSelectedSegKey(card.segKey)
+        requestAnimationFrame(() => cardElsRef.current[card.segKey]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }))
+      }
     }
-  }, [jumpTarget, symbolIndex, scrollToLine])
+  }, [file?.path, jumpTarget, symbolIndex, scrollToLine, lines.length, visibleCards])
 
   const handleClickKeyLine = (start: number, end: number) => {
     unfoldRange(start, end)
@@ -368,6 +378,10 @@ export function CodeReader({
                   onScroll={scheduleMeasureConnector}
                 >
                   {visibleCards.map((item) => {
+                    const jumpToStart = () => {
+                      setSelectedSegKey(item.segKey)
+                      scrollToLine(item.seg.startLine)
+                    }
                     const isLinked =
                       hoveredCardKey === item.segKey ||
                       codeHoveredSegKey === item.segKey ||
@@ -376,7 +390,10 @@ export function CodeReader({
                       <MarginaliaCard
                         key={item.segKey}
                         seg={item.seg}
-                        onAnalyzeSection={(force) => onAnalyzeSection(item.seg.startLine, force)}
+                        onAnalyzeSection={(force) => {
+                          jumpToStart()
+                          onAnalyzeSection(item.seg.startLine, force)
+                        }}
                         canAnalyzeSection={canAnalyzeSection}
                         isAnalyzing={analyzingStartLine === item.seg.startLine}
                         segKey={item.segKey}
@@ -393,10 +410,7 @@ export function CodeReader({
                         registerBadgeEl={registerBadgeEl}
                         onHoverCard={setHoveredCardKey}
                         onHoverKeyLine={setHoveredKeyLine}
-                        onJumpToStart={(ln) => {
-                          setSelectedSegKey(item.segKey)
-                          scrollToLine(ln, true)
-                        }}
+                        onJumpToStart={jumpToStart}
                         onClickKeyLine={handleClickKeyLine}
                         onOpenAsk={(k) => {
                           setSelectedSegKey(k)

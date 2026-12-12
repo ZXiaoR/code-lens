@@ -89,7 +89,9 @@ export function UsageModal({ open, onClose, onOpenFile }: UsageModalProps) {
                     return (
                       <div key={`${entry.ts}-${idx}`} className="usage-row">
                         <div className="usage-row-top">
-                          <button
+                          {entry.path === '(全局架构导览)' || entry.path?.startsWith('(模块导览) ') ? (
+                            <strong>{entry.path}</strong>
+                          ) : <button
                             type="button"
                             className="usage-file"
                             onClick={() => {
@@ -98,7 +100,7 @@ export function UsageModal({ open, onClose, onOpenFile }: UsageModalProps) {
                             }}
                           >
                             {entry.path}
-                          </button>
+                          </button>}
                           <div className="usage-meta">
                             <span>{entry.provider}</span>
                             <span>

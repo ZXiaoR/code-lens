@@ -10,3 +10,10 @@ export function estimateTokens(text = '') {
 export class ContextBudgetError extends Error {}
 
 export const DEFAULT_CONTEXT_BUDGET = Object.freeze({ numCtx: 16384, maxOutputTokens: 4096, safetyTokens: 1024 })
+
+/** Group guide requests into a small set of context sizes. The transport
+ * still checks the full prompt, output and safety margin before sending. */
+export function guideContextSize(inputTokens: number, reserve: number) {
+  const rounded = Math.ceil((inputTokens + reserve) / 4096) * 4096
+  return Math.max(DEFAULT_CONTEXT_BUDGET.numCtx, Math.min(32768, rounded))
+}

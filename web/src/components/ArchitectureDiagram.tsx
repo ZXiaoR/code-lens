@@ -1,18 +1,35 @@
-import type { MouseEvent, WheelEvent } from 'react'
+import type { MouseEvent, ReactNode, WheelEvent } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { computeArchitectureLayout, type DiagramInput } from '../lib/archLayout'
 
 interface ArchitectureDiagramProps {
   repoName: string
   diagram: DiagramInput
+  badge?: string
+  mode?: 'directory' | 'neighbors' | 'direct'
+  children?: ReactNode
+  selectedModule?: string
+  onSelectModule?: (moduleId: string) => void
 }
 
 const FONT_SANS = "'Inter', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif"
 const FONT_MONO = "'Geist Mono', 'SF Mono', ui-monospace, Menlo, monospace"
 
-export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramProps) {
-  const layout = useMemo(() => computeArchitectureLayout(diagram), [diagram])
+export function ArchitectureDiagram({ repoName, diagram, badge, mode, children, selectedModule, onSelectModule }: ArchitectureDiagramProps) {
+  const directory = mode === 'directory' || mode === 'neighbors'
+  const layout = useMemo(() => computeArchitectureLayout(diagram, mode === 'direct' || mode === 'neighbors' ? 3 : 5), [diagram, mode])
 
+  const moduleByNode = useMemo(() => new Map(diagram.layers.flatMap(l => l.nodes.map(n => [n.id, n.moduleId] as const))), [diagram])
+
+  const [hovered, setHovered] = useState('')
+  const [focused, setFocused] = useState('')
+  const selected = selectedModule ? layout.nodes.find(n => moduleByNode.get(n.id) === selectedModule)?.id : undefined
+  const highlight = hovered || focused || selected
+  const neighbors = new Set<string>()
+  for (const edge of layout.edges) {
+    if (edge.from === highlight) neighbors.add(edge.to)
+    if (edge.to === highlight) neighbors.add(edge.from)
+  }
   const [scale, setScale] = useState(1)
   const [offset, setOffset] = useState({ x: 0, y: 0 })
   const [dragging, setDragging] = useState(false)
@@ -20,6 +37,8 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
   const dragStartRef = useRef({ x: 0, y: 0, ox: 0, oy: 0 })
 
   useEffect(() => {
+    setHovered('')
+    setFocused('')
     setScale(1)
     setOffset({ x: 0, y: 0 })
   }, [diagram])
@@ -60,22 +79,31 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
   const stopDrag = () => setDragging(false)
 
   const resetView = () => {
+    setHovered('')
+    setFocused('')
     setScale(1)
     setOffset({ x: 0, y: 0 })
   }
 
+  const select = (moduleId: string) => {
+    setHovered('')
+    setFocused('')
+    if (!directory) setFullscreen(false)
+    onSelectModule?.(moduleId)
+  }
+
   const svgElement = (
     <svg
-      role="img"
+      role={onSelectModule ? 'group' : 'img'}
       aria-labelledby="repo-arch-title repo-arch-desc"
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       width={layout.width}
       height={layout.height}
       className="arch-svg"
     >
-      <title id="repo-arch-title">{repoName} 全局分层架构图</title>
+      <title id="repo-arch-title">{repoName + ' 全局架构图'}</title>
       <desc id="repo-arch-desc">
-        {repoName} 自顶向下的模块分层与调用流向架构图，共 {layout.zones.length} 层、{layout.nodes.length} 个核心模块。
+        {repoName} 当前展示 {layout.nodes.length} 个{directory ? '目录分组' : '模块'}、{layout.edges.length} 组引用。箭头指向被引用方，虚线仅表示类型引用。
       </desc>
       <defs>
         <marker id="arch-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
@@ -83,9 +111,6 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
         </marker>
         <marker id="arch-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
           <polygon points="0 0, 8 3, 0 6" fill="#4f46e5" />
-        </marker>
-        <marker id="arch-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-          <polygon points="0 0, 8 3, 0 6" fill="#2563eb" />
         </marker>
       </defs>
 
@@ -129,11 +154,13 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
 
       {/* 3. Orthogonal connectors & masked labels (drawn BEFORE boxes) */}
       {layout.edges.map((e) => {
-        const stroke = e.accent ? '#4f46e5' : '#64748b'
-        const strokeWidth = e.dashed ? 1.1 : e.accent ? 1.5 : 1.25
-        const marker = e.accent ? 'url(#arch-arrow-accent)' : 'url(#arch-arrow)'
+        const accent = e.from === highlight || e.to === highlight
+        const stroke = accent ? '#4f46e5' : '#64748b'
+        const strokeWidth = accent ? 2 : e.dashed ? 1.1 : 1.25
+        const marker = accent ? 'url(#arch-arrow-accent)' : 'url(#arch-arrow)'
         return (
-          <g key={e.key}>
+          <g key={e.key} opacity={!highlight || accent ? 1 : 0.12}>
+            <title>{e.title}</title>
             {e.isLine ? (
               <line
                 x1={e.x1}
@@ -155,29 +182,21 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
                 markerEnd={marker}
               />
             )}
-            {e.label && (
-              <>
-                <rect
-                  x={e.label.maskX}
-                  y={e.label.maskY}
-                  width={e.label.maskW}
-                  height={e.label.maskH}
-                  rx={2}
-                  fill="#ffffff"
-                />
-                <text
-                  x={e.label.textX}
-                  y={e.label.textY}
-                  fill={e.accent ? '#4f46e5' : '#64748b'}
-                  fontSize={11.5}
-                  fontWeight={500}
-                  fontFamily={FONT_SANS}
-                  textAnchor="middle"
-                >
-                  {e.label.text}
-                </text>
-              </>
-            )}
+          </g>
+        )
+      })}
+
+      {/* Paint masks after every connector so later strokes cannot cross text. */}
+      {layout.edges.map(({ key, from, to, label }) => {
+        if (!label) return null
+        const accent = from === highlight || to === highlight
+        return (
+          <g key={key + '-label'} opacity={!highlight || accent ? 1 : 0.12} pointerEvents="none">
+            <rect x={label.maskX} y={label.maskY} width={label.maskW} height={label.maskH} rx={2} fill="#ffffff" />
+            <text x={label.textX} y={label.textY} fill={accent ? '#4f46e5' : '#475569'}
+              fontSize={11.5} fontWeight={500} fontFamily={FONT_SANS} textAnchor="middle">
+              {label.text}
+            </text>
           </g>
         )
       })}
@@ -186,23 +205,46 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
       {layout.nodes.map((n) => {
         const cx = n.x + n.w / 2
         const hasSub = Boolean(n.sublabel)
+        const active = n.id === highlight
+        const linked = neighbors.has(n.id)
         return (
-          <g key={n.id}>
-            <rect x={n.x} y={n.y} width={n.w} height={n.h} rx={6} fill="#ffffff" />
+          <g key={n.id}
+            className={moduleByNode.get(n.id) && onSelectModule ? 'arch-module-link' : undefined}
+            role={moduleByNode.get(n.id) && onSelectModule ? 'button' : undefined}
+            tabIndex={moduleByNode.get(n.id) && onSelectModule ? 0 : undefined}
+            aria-label={moduleByNode.get(n.id) && onSelectModule ? '查看' + n.label + (directory ? '下的模块' : '的模块职责') : undefined}
+            aria-current={selected === n.id ? 'true' : undefined}
+            onMouseEnter={() => setHovered(n.id)}
+            onMouseLeave={() => setHovered('')}
+            onFocus={() => setFocused(n.id)}
+            onBlur={() => setFocused('')}
+            onMouseDown={e => { if (moduleByNode.get(n.id)) e.stopPropagation() }}
+            onClick={() => {
+              const moduleId = moduleByNode.get(n.id)
+              if (moduleId && onSelectModule) { select(moduleId) }
+            }}
+            onKeyDown={e => {
+              const moduleId = moduleByNode.get(n.id)
+              if (moduleId && onSelectModule && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault()
+                select(moduleId)
+              }
+            }}>
+            <title>{[n.label, n.sublabel].filter(Boolean).join(' · ')}</title>
             <rect
               x={n.x}
               y={n.y}
               width={n.w}
               height={n.h}
               rx={6}
-              fill={n.focal ? '#eef2ff' : '#ffffff'}
-              stroke={n.focal ? '#4f46e5' : 'rgba(15, 23, 42, 0.18)'}
-              strokeWidth={n.focal ? 1.5 : 1}
+              fill={active ? '#eef2ff' : '#ffffff'}
+              stroke={active ? '#4f46e5' : linked ? '#818cf8' : 'rgba(15, 23, 42, 0.22)'}
+              strokeWidth={active ? 2 : linked ? 1.5 : 1}
             />
             <text
               x={cx}
               y={hasSub ? n.y + 27 : n.y + 36}
-              fill={n.focal ? '#312e81' : '#0f172a'}
+              fill={active ? '#312e81' : '#0f172a'}
               fontSize={13}
               fontWeight={600}
               fontFamily={FONT_SANS}
@@ -214,7 +256,7 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
               <text
                 x={cx}
                 y={n.y + 46}
-                fill={n.focal ? '#4f46e5' : '#64748b'}
+                fill={active ? '#4f46e5' : '#64748b'}
                 fontSize={10.5}
                 fontFamily={FONT_MONO}
                 textAnchor="middle"
@@ -231,8 +273,12 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
   const body = (
     <div className={`arch-card ${fullscreen ? 'is-fullscreen' : ''}`}>
       <div className="arch-toolbar">
-        <span className="arch-toolbar-title">全局架构图</span>
+        <div className="arch-toolbar-left">
+          <span className="arch-toolbar-title">{mode === 'direct' ? '模块关系图' : '全局架构图'}</span>
+          {badge && <span className="atlas-mode-badge">{badge}</span>}
+        </div>
         <div className="arch-controls">
+          {selected && <button type="button" className="arch-ctrl-btn arch-clear" onClick={() => onSelectModule?.('')}>清除选中</button>}
           <button
             type="button"
             className="arch-ctrl-btn"
@@ -271,6 +317,14 @@ export function ArchitectureDiagram({ repoName, diagram }: ArchitectureDiagramPr
         </div>
       </div>
 
+      {children}
+      <p className="arch-guide">
+        {mode === 'directory' ? '仅汇总本层分组间的引用。点击目录展开，点击单个模块查看直接引用。'
+          : mode === 'neighbors' ? '本层关系较多，仅显示所选分组在本层的直接引用。点击节点继续展开。'
+          : mode === 'direct' ? '仅显示当前模块与本页相邻模块的直接引用。点击节点定位职责卡片。'
+          : onSelectModule ? '悬停或聚焦查看直接引用，点击定位职责卡片。' : ''}
+        箭头指向被引用方，虚线仅表示类型引用。{!mode && '按引用深度分层，循环引用放在同层，层级不代表执行顺序。'}
+      </p>
       <div
         className={`arch-viewport ${dragging ? 'is-dragging' : ''}`}
         onWheel={handleWheel}

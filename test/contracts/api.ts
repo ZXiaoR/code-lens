@@ -12,6 +12,11 @@ export type ContractIdentity = [
   Assert<Equal<Shared.FileAnnotation, UI.FileAnnotation>>,
   Assert<Equal<Shared.FileAnnotation, NonNullable<AnalyzeOptions['seed']>>>,
   Assert<Equal<Shared.CodeSegment, UI.CodeSegment>>,
+  Assert<Equal<Shared.RepoStaticModule['paths'], UI.RepoAtlasData['modules'][number]['paths']>>,
+  Assert<Equal<NonNullable<Shared.RepoAtlasData['groupRoles']>[number]['path'], UI.ArchitectureLevel['groups'][number]['path']>>,
+  Assert<Equal<Shared.ArchitectureLevel['groups'][number]['children'], UI.RepoStaticInfo['architectureOverview']>>,
+  Assert<Equal<Awaited<ReturnType<typeof Client.fetchAtlas>>, Shared.AtlasResponse>>,
+  Assert<Equal<Awaited<ReturnType<typeof Client.clearProjectCache>>, Shared.ApiResponseMap['/api/cache/clear']>>,
   Assert<Equal<Shared.TokenUsage, NonNullable<AnalyzeOptions['seed']>['usage']>>,
   Assert<Equal<Shared.AnalysisEvent, Parameters<NonNullable<AnalyzeOptions['onProgress']>>[0]>>,
   Assert<Equal<Shared.AnalyzeStreamEvent, Client.AnalyzeStreamEvent>>,
@@ -20,6 +25,8 @@ export type ContractIdentity = [
   Assert<Equal<Awaited<ReturnType<typeof Client.analyzeFile>>, Shared.AnalyzeFileResponse>>,
   Assert<Equal<Awaited<ReturnType<typeof Client.askAboutBlock>>, Shared.AskBlockResponse>>,
   Assert<Equal<Awaited<ReturnType<typeof Client.generateAtlas>>, Shared.AtlasResponse>>,
+  Assert<Equal<Parameters<typeof Client.generateModuleGuide>[0], Shared.ApiRequestMap['/api/module-guide']>>,
+  Assert<Equal<Awaited<ReturnType<typeof Client.generateModuleGuide>>, Shared.ApiResponseMap['/api/module-guide']>>,
   Assert<Equal<Parameters<typeof Client.askAboutBlock>[0], Shared.AskBlockRequest>>,
 ]
 

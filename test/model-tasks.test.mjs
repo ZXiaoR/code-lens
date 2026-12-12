@@ -13,7 +13,7 @@ import { requestOllamaChat } from '../server/llm/ollama-client.ts'
 const askOptions = { relPath: 'main.ts', code: 'return 2', question: 'why', model: 'test', startLine: 1, endLine: 1 }
 const info = { repoName: 'fixture', totalCodeFiles: 1, stack: ['TypeScript'], modules: [],
   entrypoints: [], topHubs: [], moduleEdges: [], allFileSet: new Set(['main.ts']) }
-const atlasAnswer = { tagline: '仓库导览', architectureFlow: '输入 → 输出', modules: [], readingPath: [] }
+const atlasAnswer = { tagline: '仓库导览', architectureFlow: '输入 → 输出', modules: [] }
 const reply = (content, extra = {}) => new Response(JSON.stringify({ message: { content },
   done_reason: 'stop', prompt_eval_count: 10, eval_count: 5, ...extra }))
 const tick = () => new Promise(resolve => setImmediate(resolve))

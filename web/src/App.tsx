@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   analyzeFileStream,
+  clearProjectCache,
   type AnalysisMode,
   fetchAtlas,
   fetchFile,
@@ -9,6 +10,7 @@ import {
   fetchTree,
   fetchUsage,
   generateAtlas,
+  generateModuleGuide,
   resolveImport,
   resolveSymbol,
   switchRepo,
@@ -67,8 +69,14 @@ export function App() {
   const [isCustomPrompt, setIsCustomPrompt] = useState(false)
   const [atlasData, setAtlasData] = useState<AtlasResponse | null>(null)
   const [atlasGenerating, setAtlasGenerating] = useState(false)
+  const [guidePath, setGuidePath] = useState('')
+  const [clearingCache, setClearingCache] = useState(false)
+  const [cacheNotice, setCacheNotice] = useState('')
   const [atlasError, setAtlasError] = useState('')
-  const [jumpTarget, setJumpTarget] = useState<{ symbol: string; seq: number } | null>(null)
+  const [jumpTarget, setJumpTarget] = useState<{ symbol?: string; line?: number; seq: number } | null>(null)
+  const fileRequestRef = useRef(0)
+  const atlasLoadRef = useRef(0)
+  const treeLoadRef = useRef(0)
 
   const currentPathRef = useRef<string | null>(null)
   currentPathRef.current = currentFile?.path ?? null
@@ -81,36 +89,95 @@ export function App() {
     atlasControllerRef.current?.abort()
     atlasControllerRef.current = null
     setAtlasGenerating(false)
+    setGuidePath('')
   }, [])
 
   useEffect(() => () => {
+    fileRequestRef.current++
+    atlasLoadRef.current++
+    treeLoadRef.current++
     atlasControllerRef.current?.abort()
     jobControllersRef.current.forEach((controller) => controller.abort())
   }, [])
 
   const loadTree = useCallback(async (model: string) => {
+    const request = ++treeLoadRef.current
     const res = await fetchTree(model)
+    if (request !== treeLoadRef.current) return
     setTree(res.tree)
     setCachedPaths(new Set(res.cachedPaths))
   }, [])
 
   const loadAtlas = useCallback(async (model: string) => {
+    const request = ++atlasLoadRef.current
+    const treeRequest = ++treeLoadRef.current
+    setAtlasError('')
     try {
-      const res = await fetchAtlas(model)
+      const { fileTree, ...res } = await fetchAtlas(model, true)
+      if (request !== atlasLoadRef.current) return
+      if (fileTree && treeRequest === treeLoadRef.current) {
+        setTree(fileTree.tree)
+        setCachedPaths(new Set(fileTree.cachedPaths))
+      }
       setAtlasData(res)
-    } catch {
-      // ignore initial static scan error
+      if (!fileTree && treeRequest === treeLoadRef.current) await loadTree(model)
+    } catch (error) {
+      if (request !== atlasLoadRef.current) return
+      setAtlasError(error instanceof Error ? error.message : String(error))
+      if (treeRequest === treeLoadRef.current) await loadTree(model).catch(() => {})
     }
-  }, [])
+  }, [loadTree])
+
+  useEffect(() => {
+    if (!cacheNotice) return
+    const timer = window.setTimeout(() => setCacheNotice(''), 3500)
+    return () => window.clearTimeout(timer)
+  }, [cacheNotice])
+
+  const handleClearCache = async () => {
+    if (clearingCache || atlasControllerRef.current || jobControllersRef.current.size) return
+    const request = ++atlasLoadRef.current
+    setClearingCache(true)
+    setCacheNotice('')
+    setAtlasError('')
+    try {
+      const { removed } = await clearProjectCache(rootDir)
+      if (request !== atlasLoadRef.current) return
+      setCachedPaths(new Set())
+      setCacheHits(0)
+      setAtlasData(prev => prev && { ...prev, moduleGuides: [], atlas: null, cached: false })
+      setCacheNotice(removed ? `已清除当前项目的 ${removed} 项缓存` : '当前项目暂无可清除的缓存')
+      await loadAtlas(providerRef.current)
+    } catch (error) {
+      if (request === atlasLoadRef.current) setAtlasError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setClearingCache(false)
+    }
+  }
 
   const handleGenerateAtlas = useCallback(
-    async (force: boolean) => {
+    async (force: boolean, modulePath = '') => {
       if (atlasControllerRef.current) return
+      const repoHash = atlasData?.staticInfo.repoHash
+      if (modulePath && !repoHash) return
       const controller = new AbortController()
       atlasControllerRef.current = controller
+      setGuidePath(modulePath)
       setAtlasGenerating(true)
       setAtlasError('')
       try {
+        if (modulePath && repoHash) {
+          const { guide, cached } = await generateModuleGuide({
+            repoHash, path: modulePath, provider: providerRef.current, force,
+          }, controller.signal)
+          if (controller.signal.aborted || guide.provider !== providerRef.current) return
+          setAtlasData(prev => prev?.staticInfo.repoHash === repoHash ? {
+            ...prev, moduleGuides: [...(prev.moduleGuides || []).filter(g => g.path !== modulePath), guide],
+          } : prev)
+          if (cached) setCacheHits(n => n + 1)
+          else setSessionTokens(n => n + guide.usage.total)
+          return
+        }
         const res = await generateAtlas(providerRef.current, force, controller.signal)
         if (controller.signal.aborted) return
         setAtlasData(res)
@@ -118,7 +185,10 @@ export function App() {
           setSessionTokens((n) => n + (res.atlas?.usage?.total || 0))
         }
       } catch (err) {
-        if (!controller.signal.aborted) setAtlasError(err instanceof Error ? err.message : String(err))
+        if (!controller.signal.aborted) {
+          const message = err instanceof Error ? err.message : String(err)
+          setAtlasError(modulePath ? modulePath + ' · ' + message : message)
+        }
       } finally {
         if (atlasControllerRef.current === controller) {
           atlasControllerRef.current = null
@@ -126,7 +196,7 @@ export function App() {
         }
       }
     },
-    [],
+    [atlasData?.staticInfo.repoHash],
   )
 
   const refreshMeta = useCallback(
@@ -142,13 +212,13 @@ export function App() {
         setAvailableProviders(meta.availableProviders)
         setProvider(meta.defaultProvider)
         if (reloadData) {
-          await Promise.all([loadTree(meta.defaultProvider), loadAtlas(meta.defaultProvider)])
+          await loadAtlas(meta.defaultProvider)
         }
       } finally {
         setRecheckingOllama(false)
       }
     },
-    [loadTree, loadAtlas],
+    [loadAtlas],
   )
 
   useEffect(() => {
@@ -327,8 +397,9 @@ export function App() {
   const openFile = useCallback(
     async (
       relPath: string,
-      opts: { recordHistory?: boolean; model?: string; targetSymbol?: string } = {},
+      opts: { recordHistory?: boolean; model?: string; targetSymbol?: string; targetLine?: number } = {},
     ) => {
+      const request = ++fileRequestRef.current
       const model = opts.model ?? provider
       const recordHistory = opts.recordHistory ?? true
 
@@ -340,9 +411,10 @@ export function App() {
       setErrorStatus(null)
       try {
         const data = await fetchFile(relPath, model)
+        if (request !== fileRequestRef.current) return false
         setCurrentFile(data)
-        if (opts.targetSymbol) {
-          setJumpTarget({ symbol: opts.targetSymbol, seq: Date.now() })
+        if (opts.targetSymbol || opts.targetLine) {
+          setJumpTarget({ symbol: opts.targetSymbol, line: opts.targetLine, seq: request })
         } else {
           setJumpTarget(null)
         }
@@ -358,11 +430,14 @@ export function App() {
           setCachedPaths((prev) => new Set(prev).add(relPath))
           setCacheHits((n) => n + 1)
         }
+        return true
       } catch (err) {
+        if (request !== fileRequestRef.current) return false
         setErrorStatus({
           path: relPath,
           text: `读取失败: ${err instanceof Error ? err.message : String(err)}`,
         })
+        return false
       }
     },
     [provider],
@@ -379,6 +454,9 @@ export function App() {
 
   const handleSwitchRepo = useCallback(
     async (targetPath: string) => {
+      fileRequestRef.current++
+      atlasLoadRef.current++
+      cancelAtlas()
       const res = await switchRepo(targetPath)
       cancelAtlas()
       jobControllersRef.current.forEach((controller) => controller.abort())
@@ -389,25 +467,29 @@ export function App() {
       setRecentRepos(res.recentRepos || [])
       setCurrentFile(null)
       setFileHistory([])
+      setTree([])
+      setCachedPaths(new Set())
       setExpandedDirs(new Set())
       setErrorStatus(null)
       setAtlasError('')
       setAtlasData(null)
-      await Promise.all([loadTree(providerRef.current), loadAtlas(providerRef.current)])
+      setCacheNotice('')
+      await loadAtlas(providerRef.current)
     },
-    [loadTree, loadAtlas, cancelAtlas],
+    [loadAtlas, cancelAtlas],
   )
 
   const handleChangeProvider = useCallback(
     async (nextModel: string) => {
       cancelAtlas()
+      setAtlasData(null)
       setProvider(nextModel)
-      await Promise.all([loadTree(nextModel), loadAtlas(nextModel)])
+      await loadAtlas(nextModel)
       if (currentPathRef.current) {
         void openFile(currentPathRef.current, { recordHistory: false, model: nextModel })
       }
     },
-    [loadTree, loadAtlas, openFile, cancelAtlas],
+    [loadAtlas, openFile, cancelAtlas],
   )
 
   const handleGoBack = useCallback(() => {
@@ -480,7 +562,7 @@ export function App() {
         isCustomPrompt={isCustomPrompt}
         onOpenUsage={() => setUsageModalOpen(true)}
         onOpenPrompts={() => setPromptModalOpen(true)}
-        onGoHome={() => setCurrentFile(null)}
+        onGoHome={() => { fileRequestRef.current++; setCurrentFile(null); void loadAtlas(provider) }}
         isHome={!currentFile}
       />
       <OllamaSetupBanner
@@ -530,10 +612,16 @@ export function App() {
             cachedPaths={cachedPaths}
             canUseModel={ollamaStatus === 'ready'}
             generating={atlasGenerating}
+            guidePath={guidePath}
+            onGenerateModule={(path, force) => void handleGenerateAtlas(force, path)}
+            clearingCache={clearingCache}
+            cacheNotice={cacheNotice}
+            fileBusy={Object.keys(runningJobs).length > 0}
+            onClearCache={handleClearCache}
             error={atlasError}
             onCancel={cancelAtlas}
             onGenerate={(force) => void handleGenerateAtlas(force)}
-            onSelectFile={(p) => void openFile(p)}
+            onSelectFile={(p, targetLine) => void openFile(p, { targetLine })}
           />
         )}
       </div>

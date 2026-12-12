@@ -6,11 +6,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { analyzeSourceAstSync, warmAstForPath } from '../code/ast.js'
 import { buildFileSkeleton } from '../code/chunker.js'
-import { generateRepoAtlas } from '../analysis/repo-guide.js'
+import { generateRepoAtlas, restoreRepoAtlas } from '../analysis/repo-guide.js'
+import { generateModuleGuide, moduleGuidePrompt, restoreModuleGuide } from '../analysis/module-guide.js'
+import { createRepoSnapshots } from '../analysis/repo-snapshot.js'
+import { readModuleCache, writeModuleCache } from '../storage/module-cache.js'
 import { readAtlasCache, writeAtlasCache } from '../storage/atlas-cache.js'
-import { scanRepoStatic } from '../code/repo-scan.js'
 import {
   appendUsageLog,
+  clearProjectCache,
   hashContent,
   listCachedPaths,
   readRecentRepos,
@@ -113,6 +116,8 @@ function serveStatic(res, webDistDir, pathname) {
 
 export function createRequestHandler({ initialRootDir, defaultModel, webDistDir }: {initialRootDir: string; defaultModel: string; webDistDir: string}) {
   let rootDir = initialRootDir
+  const snapshots = createRepoSnapshots()
+  const cacheWriters = new Map<IncomingMessage, string>()
   recordRecentRepo(rootDir)
 
   return async function handleRequest(req: IncomingMessage, res: ServerResponse) {
@@ -125,6 +130,24 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
     const signal = controller.signal
 
     try {
+      if (req.method === 'POST' && url.pathname === '/api/cache/clear') {
+        if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+          return sendJson<ApiError>(res, 415, { error: '请使用 JSON 请求清理缓存' })
+        }
+        const body = await readBody(req)
+        if (body?.rootDir !== rootDir) {
+          return sendJson<ApiError>(res, 409, { error: '当前项目已切换，请刷新后重试' })
+        }
+        if ([...cacheWriters.values()].includes(rootDir)) {
+          return sendJson<ApiError>(res, 409, { error: '当前项目正在生成内容，请稍后再清理缓存' })
+        }
+        const removed = clearProjectCache(rootDir, () => snapshots.load(rootDir).snapshot.info.repoHash)
+        snapshots.clear()
+        return sendJson<ApiResponseMap['/api/cache/clear']>(res, 200, { removed })
+      }
+      if (req.method === 'POST' && ['/api/atlas', '/api/module-guide', '/api/analyze', '/api/analyze-stream'].includes(url.pathname)) {
+        cacheWriters.set(req, rootDir)
+      }
       if (req.method === 'GET' && url.pathname === '/api/meta') {
         const ollama = await inspectOllamaStatus(defaultModel)
         return sendJson<ApiResponseMap['/api/meta']>(res, 200, {
@@ -169,6 +192,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         if (!fs.existsSync(nextRoot) || !fs.statSync(nextRoot).isDirectory()) {
           return sendJson<ApiError>(res, 404, { error: `目录不存在: ${nextRoot}` })
         }
+        if (nextRoot !== rootDir) snapshots.clear()
         rootDir = nextRoot
         recordRecentRepo(rootDir)
         console.log(`[code-lens] Switched active repo to ${rootDir}`)
@@ -179,37 +203,68 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         })
       }
 
-      if (req.method === 'GET' && url.pathname === '/api/atlas') {
-        const provider = url.searchParams.get('provider') || defaultModel
-        const info = scanRepoStatic(rootDir)
-        const cached = readAtlasCache(info.repoHash, provider)
-        const { allFileSet: _omit, readmeExcerpt: _omit2, ...staticData } = info
-        return sendJson<ApiResponseMap['/api/atlas']>(res, 200, {
-          staticInfo: staticData,
-          atlas: cached,
-          cached: Boolean(cached),
-        })
-      }
-
-      if (req.method === 'POST' && url.pathname === '/api/atlas') {
+      if (req.method === 'POST' && url.pathname === '/api/module-guide') {
         const repoRoot = rootDir
         const body = await readBody(req)
-        const provider = String(body.provider || defaultModel)
-        const force = Boolean(body.force)
-        const info = scanRepoStatic(repoRoot)
-        const { allFileSet: _omit, readmeExcerpt: _omit2, ...staticData } = info
+        const { provider, path: modulePath, repoHash } = body
+        if (typeof provider !== 'string' || !provider.trim() || typeof modulePath !== 'string' || typeof repoHash !== 'string') {
+          return sendJson<ApiError>(res, 400, { error: '缺少项目指纹、模块路径或模型' })
+        }
+        if (repoRoot !== rootDir) return sendJson<ApiError>(res, 409, { error: '当前项目已切换，请刷新后重试' })
+        const { snapshot } = snapshots.load(repoRoot)
+        const { info } = snapshot
+        if (info.repoHash !== repoHash) {
+          return sendJson<ApiError>(res, 409, { error: '项目已变化，请刷新首页后重试' })
+        }
+        const mod = info.coreModules?.find(m => m.path === modulePath)
+        if (!mod) return sendJson<ApiError>(res, 404, { error: '未找到对应的源码模块' })
+        const plan = snapshot.modulePlan(mod)
+        const saved = body.force === true ? null : readModuleCache(repoRoot, provider, modulePath)
+        const cached = saved && restoreModuleGuide(plan, saved)
+        if (cached) return sendJson<ApiResponseMap['/api/module-guide']>(res, 200, { guide: cached, cached: true })
+        const guide = await generateModuleGuide(plan, provider, signal)
+        signal.throwIfAborted()
+        if (!snapshots.isCurrent(snapshot)) {
+          return sendJson<ApiError>(res, 409, { error: '生成期间项目已变化，模块导览未保存，请刷新后重试' })
+        }
+        writeModuleCache(repoRoot, plan.fingerprint, guide)
+        appendUsageLog({ ts: guide.generatedAt, repo: path.basename(repoRoot), path: '(模块导览) ' + modulePath,
+          provider, elapsedMs: guide.elapsedMs, usage: guide.usage, prompt: moduleGuidePrompt })
+        return sendJson<ApiResponseMap['/api/module-guide']>(res, 200, { guide, cached: false })
+      }
 
-        if (!force) {
-          const cached = readAtlasCache(info.repoHash, provider)
-          if (cached) {
-            return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: staticData, atlas: cached, cached: true })
-          }
+      if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/atlas') {
+        const repoRoot = rootDir
+        const body = req.method === 'POST' ? await readBody(req) : null
+        const provider = body ? String(body.provider || defaultModel) : url.searchParams.get('provider') || defaultModel
+        if (repoRoot !== rootDir) return sendJson<ApiError>(res, 409, { error: '当前项目已切换，请刷新后重试' })
+        const { snapshot, tree } = snapshots.load(repoRoot)
+        const { info } = snapshot
+        const { allFileSet: _omit, readmeExcerpt: _omit2, sourceContext: _omit3, referenceContext: _omit4,
+          moduleContext: _omit5, ...staticData } = info
+        const moduleGuides = (info.coreModules || []).flatMap(mod => {
+          const saved = readModuleCache(repoRoot, provider, mod.path)
+          const guide = saved && restoreModuleGuide(snapshot.modulePlan(mod), saved)
+          return guide ? [guide] : []
+        })
+        const cached = body?.force ? null : restoreRepoAtlas(info, readAtlasCache(info.repoHash, provider))
+        if (!body || cached) {
+          const fileTree = req.method === 'GET' && url.searchParams.get('includeTree') === '1'
+            ? { tree, cachedPaths: listCachedPaths(repoRoot, provider + getAnalysisPromptTag(readPromptConfig())) }
+            : undefined
+          return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: staticData, fileTree, atlas: cached, moduleGuides, cached: Boolean(cached) })
+        }
+        if (!info.coreModules?.length) {
+          return sendJson<ApiError>(res, 422, { error: '未识别到可解释的源码模块，请先从文件树查看项目内容。' })
         }
 
         console.log(`[code-lens] Generating Repo Atlas via Ollama (${provider})...`)
         const atlas = await generateRepoAtlas({ staticInfo: info, model: provider, signal })
         signal.throwIfAborted()
-        writeAtlasCache(info.repoHash, provider, atlas)
+        if (!snapshots.isCurrent(snapshot)) {
+          return sendJson<ApiError>(res, 409, { error: '生成期间仓库内容发生变化，导览未保存。请重新生成。' })
+        }
+        if (!atlas.partial) writeAtlasCache(info.repoHash, provider, atlas, repoRoot)
         appendUsageLog({
           ts: atlas.generatedAt,
           repo: path.basename(repoRoot),
@@ -219,7 +274,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           usage: atlas.usage,
           prompt: atlas.prompt,
         })
-        return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: staticData, atlas, cached: false })
+        return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: staticData, atlas, moduleGuides, cached: false })
       }
 
       if (req.method === 'GET' && url.pathname === '/api/prompts') {
@@ -376,7 +431,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         })
       }
 
-      if (req.method === 'GET') {
+      if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
         return serveStatic(res, webDistDir, url.pathname)
       }
 
@@ -388,6 +443,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         sendJson<ApiError>(res, err instanceof FileAnalysisError ? err.statusCode : 500, { error: err?.message || String(err) })
       }
     } finally {
+      cacheWriters.delete(req)
       res.off('close', onDisconnect)
       req.off('aborted', onDisconnect)
     }

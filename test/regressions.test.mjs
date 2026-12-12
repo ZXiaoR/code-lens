@@ -37,14 +37,14 @@ test('atlas cache invalidates on source edits, README changes, and file addition
   }
 })
 
-test('atlas tracks files beyond the 300-file import-scan limit', () => {
+test('atlas tracks files beyond the previous 320-file sample', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-atlas-large-'))
   try {
-    for (let i = 0; i < 301; i++) {
+    for (let i = 0; i < 351; i++) {
       fs.writeFileSync(path.join(root, `file-${String(i).padStart(3, '0')}.js`), 'export const x = 1')
     }
     const before = scanRepoStatic(root).repoHash
-    fs.writeFileSync(path.join(root, 'file-300.js'), 'export const x = 200')
+    fs.writeFileSync(path.join(root, 'file-350.js'), 'export const x = 200')
     assert.notEqual(scanRepoStatic(root).repoHash, before)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })

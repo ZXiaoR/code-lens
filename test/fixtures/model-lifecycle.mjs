@@ -46,11 +46,13 @@ const server = http.createServer((req, res) => {
 })
 const base = await listen(server)
 const controllers = []
+const { staticInfo } = await nativeFetch(base + '/api/atlas').then(r => r.json())
 function start(endpoint) {
   const controller = new AbortController(); controllers.push(controller)
   const before = requests.length
   const done = nativeFetch(base + endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    signal: controller.signal, body: JSON.stringify({ path: 'main.ts', provider: 'test', force: true,
+    signal: controller.signal, body: JSON.stringify({ path: endpoint === '/api/module-guide' ? staticInfo.coreModules[0].path : 'main.ts',
+      repoHash: staticInfo.repoHash, provider: 'test', force: true,
       mode: 'overview', question: 'why', startLine: 1, endLine: 1 }),
   }).catch(error => { assert.equal(error.name, 'AbortError'); return null })
   return { controller, done, before }
@@ -65,19 +67,24 @@ async function cancelled(request) {
   await until(() => requests[request.before]?.finished, 'HTTP handler did not settle after cancellation')
 }
 try {
-  const endpoints = ['/api/ask', '/api/atlas', '/api/analyze', '/api/analyze-stream']
+  const endpoints = ['/api/ask', '/api/atlas', '/api/module-guide', '/api/analyze', '/api/analyze-stream']
   for (const endpoint of endpoints) {
     const beforeCalls = calls, beforeClosed = closed
     const active = start(endpoint)
     await observed(active)
     if (endpoint.endsWith('stream')) await (await active.done).body.getReader().read()
     await until(() => calls === beforeCalls + 1, endpoint + ' did not reach model')
+    if (endpoint !== '/api/ask') {
+      const busy = await nativeFetch(base + '/api/cache/clear', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rootDir: root }) })
+      assert.equal(busy.status, 409)
+    }
     await cancelled(active)
     await until(() => closed === beforeClosed + 1, endpoint + ' left model generating')
     assert.equal(calls, beforeCalls + 1, 'Cancellation must not retry')
   }
   assert.equal(fs.readdirSync(path.join(process.env.HOME, '.code-lens-cache')).some(name =>
-    name.startsWith('_atlas-') || name.endsWith('-test.json') || name === '_usage.jsonl'), false,
+    name.startsWith('_atlas-') || name.startsWith('_module-') || name.endsWith('-test.json') || name === '_usage.jsonl'), false,
     'Cancelled tasks must not save results or usage as completed work')
 
   // Cancel each kind while another request holds the single shared model slot.

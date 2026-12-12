@@ -146,3 +146,59 @@ test('large evidence sets are summarized hierarchically without dropping chapter
   assert.equal(evidenceSources.size, 6)
   assert.ok(summaryCalls > 1)
 })
+
+test('single-block analysis injects exact keyLines range feedback on retry and safely strips stubborn dependency keyLines without crashing', async (t) => {
+  const promptsSeen = []
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const body = JSON.parse(init.body)
+    promptsSeen.push(body.messages[0].content)
+    const user = body.messages[1].content
+    const ids = user.match(/仅输出区块 id 为 \[([\d, ]+)\]/)?.[1].split(',').map(Number)
+    if (!ids) {
+      return response('{"summary":"主入口概览","flow":"解析参数 → 判断交互模式"}')
+    }
+    // Simulate qwen3:14b stubbornly citing helper definition L1 alongside valid in-block L5, L6
+    return response(JSON.stringify({
+      blocks: [{
+        id: ids[0],
+        importance: 'core',
+        category: 'branch',
+        title: '判定终端交互模式',
+        role: '同时要求标准输入输出为 TTY 且不属于纯运行时元数据命令时才开启交互模式。',
+        why: '',
+        keyLines: [
+          { line: 'L1', note: '辅助函数定义（越界引用）' },
+          { line: 'L5, L6', note: '交互模式综合判定条件' },
+        ],
+        pitfalls: [],
+      }],
+    }))
+  })
+
+  const content = [
+    'function isPlainMeta(p) { return Boolean(p.meta) }',
+    '',
+    'export function decideMode(parsed) {',
+    '  const tty = process.stdin.isTTY && process.stdout.isTTY',
+    '  const interactive = tty && !isPlainMeta(parsed)',
+    '  return interactive ? "interactive" : "headless"',
+    '}',
+  ].join('\n')
+
+  const result = await analyzeFileWithOllama({
+    relPath: 'main.ts',
+    content,
+    model: 'qwen3:14b',
+    mode: 'section',
+    targetStartLine: 3,
+  })
+
+  // Retry prompt on attempt 2 must explicitly tell the model which keyLines line was out of range!
+  assert.equal(promptsSeen.length, 2)
+  assert.match(promptsSeen[1], /keyLines 行号 "L1" 不在目标范围 L3-L7 内/)
+
+  // Final recovery preserves the valid explanation & in-range L5/L6 while stripping out-of-range L1!
+  const targetSeg = result.segments.find((s) => s.startLine === 3)
+  assert.equal(targetSeg?.title, '判定终端交互模式')
+  assert.deepEqual(targetSeg?.keyLines?.map((k) => k.line), ['L5', 'L6'])
+})
