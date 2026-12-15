@@ -57,6 +57,11 @@ export function ReaderHeader({ file, reading, actions, tools }: HeaderProps) {
           {file.path}
         </div>
         <span className="file-line-meta">{file.totalLines} 行</span>
+        {!isMarkdown && file.parseStatus && file.parseStatus !== 'parsed' && (
+          <span className="file-line-meta" title="部分结构可能无法识别，仍可查看源码和精读段落">
+            {file.parseStatus === 'partial' ? '部分解析' : '文本切分'}
+          </span>
+        )}
       </div>
       <div className="file-head-right">
         {statusKind === 'error' && statusText && !isBusy && (

@@ -30,22 +30,24 @@ export const CodeLineRow = memo(function CodeLineRow({
       className={`code-line ${rowClass} ${accentColor ? 'has-seg-bar' : ''}`}
       style={accentColor ? ({ '--line-accent': accentColor } as CSSProperties) : undefined}
     >
-      <span className="ln">{lineNum}</span>
-      {canFold ? (
-        <button
-          type="button"
-          className={`fold-gutter-btn ${isFolded ? 'is-folded' : ''}`}
-          title={isFolded ? `展开 (${foldedHiddenCount} 行)` : '折叠代码块'}
-          onClick={(e) => {
-            e.stopPropagation()
-            onToggleFold(lineNum)
-          }}
-        >
-          {isFolded ? '▸' : '▾'}
-        </button>
-      ) : (
-        <span className="fold-gutter-spacer" />
-      )}
+      <span className="code-gutter">
+        <span className="ln">{lineNum}</span>
+        {canFold ? (
+          <button
+            type="button"
+            className={`fold-gutter-btn ${isFolded ? 'is-folded' : ''}`}
+            title={isFolded ? `展开 (${foldedHiddenCount} 行)` : '折叠代码块'}
+            onClick={(e) => {
+              e.stopPropagation()
+              onToggleFold(lineNum)
+            }}
+          >
+            {isFolded ? '▸' : '▾'}
+          </button>
+        ) : (
+          <span className="fold-gutter-spacer" />
+        )}
+      </span>
       <span className="code-text">
         {indentSpanCh > 0 && (
           <span

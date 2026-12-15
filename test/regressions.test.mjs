@@ -11,27 +11,27 @@ test('atlas cache invalidates on source edits, README changes, and file addition
   try {
     const source = path.join(root, 'main.js')
     fs.writeFileSync(source, 'export const value = 1\n')
-    const before = scanRepoStatic(root).repoHash
-    assert.equal(scanRepoStatic(root).repoHash, before)
+    const before = scanRepoStatic(root).home.repoHash
+    assert.equal(scanRepoStatic(root).home.repoHash, before)
 
     const stat = fs.statSync(source)
     fs.writeFileSync(source, 'export const value = 2\n')
     fs.utimesSync(source, stat.atime, stat.mtime)
-    const edited = scanRepoStatic(root).repoHash
+    const edited = scanRepoStatic(root).home.repoHash
     assert.notEqual(edited, before, 'same-size edit with restored mtime must invalidate cache')
 
     fs.writeFileSync(path.join(root, 'README.md'), '# First description')
-    const readmeAdded = scanRepoStatic(root).repoHash
+    const readmeAdded = scanRepoStatic(root).home.repoHash
     assert.notEqual(readmeAdded, edited)
     fs.writeFileSync(path.join(root, 'README.md'), '# Other description')
-    assert.notEqual(scanRepoStatic(root).repoHash, readmeAdded)
+    assert.notEqual(scanRepoStatic(root).home.repoHash, readmeAdded)
 
-    const beforeAdd = scanRepoStatic(root).repoHash
+    const beforeAdd = scanRepoStatic(root).home.repoHash
     fs.writeFileSync(path.join(root, 'helper.js'), 'export function helper() {}')
-    const added = scanRepoStatic(root).repoHash
+    const added = scanRepoStatic(root).home.repoHash
     assert.notEqual(added, beforeAdd)
     fs.unlinkSync(path.join(root, 'helper.js'))
-    assert.notEqual(scanRepoStatic(root).repoHash, added)
+    assert.notEqual(scanRepoStatic(root).home.repoHash, added)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -43,9 +43,9 @@ test('atlas tracks files beyond the previous 320-file sample', () => {
     for (let i = 0; i < 351; i++) {
       fs.writeFileSync(path.join(root, `file-${String(i).padStart(3, '0')}.js`), 'export const x = 1')
     }
-    const before = scanRepoStatic(root).repoHash
+    const before = scanRepoStatic(root).home.repoHash
     fs.writeFileSync(path.join(root, 'file-350.js'), 'export const x = 200')
-    assert.notEqual(scanRepoStatic(root).repoHash, before)
+    assert.notEqual(scanRepoStatic(root).home.repoHash, before)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

@@ -92,7 +92,7 @@ export function TopBar({
         <button
           type="button"
           className="usage-btn"
-          title="今日累计消耗 · 点击查看全部历史与提示词"
+          title="今日累计消耗 · 点击查看调用记录或管理项目缓存"
           onClick={onOpenUsage}
         >
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">

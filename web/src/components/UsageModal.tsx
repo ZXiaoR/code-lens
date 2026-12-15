@@ -7,9 +7,23 @@ interface UsageModalProps {
   open: boolean
   onClose: () => void
   onOpenFile: (relPath: string) => void
+  repoName?: string
+  clearingCache?: boolean
+  clearDisabled?: boolean
+  cacheNotice?: string
+  onClearCache?: () => void
 }
 
-export function UsageModal({ open, onClose, onOpenFile }: UsageModalProps) {
+export function UsageModal({
+  open,
+  onClose,
+  onOpenFile,
+  repoName,
+  clearingCache = false,
+  clearDisabled = false,
+  cacheNotice = '',
+  onClearCache,
+}: UsageModalProps) {
   const [data, setData] = useState<UsageResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [expandedPrompt, setExpandedPrompt] = useState<Set<number>>(new Set())
@@ -42,13 +56,27 @@ export function UsageModal({ open, onClose, onOpenFile }: UsageModalProps) {
     >
       <div className="modal">
         <div className="modal-head">
-          <h3>用量与调用记录（~/.code-lens-cache/_usage.jsonl）</h3>
-          <button type="button" className="btn" onClick={onClose}>
-            关闭
-          </button>
+          <h3>用量与缓存管理</h3>
+          <div className="modal-head-actions">
+            {onClearCache && (
+              <button
+                type="button"
+                className="btn btn-clear-cache"
+                disabled={clearDisabled}
+                title={clearDisabled && !clearingCache ? '请等待当前分析完成或先停止生成' : '清除当前项目所有模型的导览和文件分析缓存，保留设置与用量记录'}
+                onClick={onClearCache}
+              >
+                {clearingCache ? '清除中…' : `清除项目缓存${repoName ? ` (${repoName})` : ''}`}
+              </button>
+            )}
+            <button type="button" className="btn" onClick={onClose}>
+              关闭
+            </button>
+          </div>
         </div>
 
         <div className="modal-body">
+          {cacheNotice && <p className="usage-cache-notice" role="status">{cacheNotice}</p>}
           {error && <p style={{ color: '#e11d48' }}>读取失败: {error}</p>}
           {!error && !data && <p>加载中...</p>}
           {data && (
@@ -85,11 +113,13 @@ export function UsageModal({ open, onClose, onOpenFile }: UsageModalProps) {
                       ? new Date(entry.ts).toLocaleString('zh-CN', { hour12: false })
                       : ''
                     const isPromptOpen = expandedPrompt.has(idx)
+                    // Older usage records stored project-level labels in the path field.
+                    const projectLabel = /^(?:\((?:全局架构导览|项目架构图)\)$|\((?:模块导览|源码主线)\) )/.test(entry.path)
 
                     return (
                       <div key={`${entry.ts}-${idx}`} className="usage-row">
                         <div className="usage-row-top">
-                          {entry.path === '(全局架构导览)' || entry.path?.startsWith('(模块导览) ') ? (
+                          {projectLabel ? (
                             <strong>{entry.path}</strong>
                           ) : <button
                             type="button"

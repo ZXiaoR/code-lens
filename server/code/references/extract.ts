@@ -1,14 +1,15 @@
-import Parser from 'web-tree-sitter'
-import type { ReferenceKind } from '../../../shared/api.js'
+import { isNode } from '../ast/nodes.js'
+import { Parser, type Node } from 'web-tree-sitter'
+import { extractOutlineFromTree } from '../ast/outline.js'
+import type { OutlineSymbol } from '../types.js'
 import { detectGrammarForPath, getLoadedGrammar } from '../ast/grammar.js'
 
-type Node = Parser.SyntaxNode
+type ReferenceKind = 'import' | 'type_import' | 're_export' | 'dynamic_import' | 'require' | 'module'
+
 export interface ImportSite {
   spec: string
   kind: ReferenceKind
   line: number
-  symbols?: string[]
-  constructed?: boolean
   member?: string
   scope?: string[]
 }
@@ -23,20 +24,20 @@ function tsxBindings(root: Node) {
     if (!scopes.has(block.id)) scopes.set(block.id, new Map())
     scopes.get(block.id)!.set(name, statement.type === 'import_statement' ? 0 : statement.endIndex)
   }
-  for (const node of root.descendantsOfType(['import_statement', 'lexical_declaration'])) {
+  for (const node of root.descendantsOfType(['import_statement', 'lexical_declaration']).filter(isNode)) {
     if (node.type === 'import_statement') {
       if (node.children[1]?.text === 'type' || node.childForFieldName('source')?.text.slice(1, -1) !== 'tsx/esm/api') continue
-      for (const item of node.descendantsOfType('import_specifier')) {
+      for (const item of node.descendantsOfType('import_specifier').filter(isNode)) {
         if (item.firstChild?.type === 'type' || item.childForFieldName('name')?.text !== 'tsImport') continue
         bind(node, item.childForFieldName('alias')?.text ?? 'tsImport')
       }
     } else if (node.firstChild?.type === 'const') {
-      for (const decl of node.namedChildren) {
+      for (const decl of node.namedChildren.filter(isNode)) {
         const pattern = decl.childForFieldName('name')
         const value = decl.childForFieldName('value')
         if (pattern?.type !== 'object_pattern' || value?.type !== 'await_expression'
           || !/^import\(\s*(['"])tsx\/esm\/api\1\s*\)$/.test(value.firstNamedChild?.text || '')) continue
-        for (const field of pattern.namedChildren) {
+        for (const field of pattern.namedChildren.filter(isNode)) {
           if (field.type === 'shorthand_property_identifier_pattern' && field.text === 'tsImport') bind(node, field.text)
           const alias = field.childForFieldName('value')
           if (field.childForFieldName('key')?.text === 'tsImport' && alias?.type === 'identifier') bind(node, alias.text)
@@ -57,21 +58,18 @@ function tsxBindings(root: Node) {
 
 function scriptImports(root: Node, offset: number): ImportSite[] {
   const sites: ImportSite[] = []
-  // A matching constructor name is a ranking hint only (a local can shadow it).
-  const constructors = new Set(root.descendantsOfType('new_expression')
-    .map(n => n.childForFieldName('constructor')?.text))
   const nodeTypes = ['import_statement', 'export_statement']
   const text = root.text
   const loader = text.includes('tsx/esm/api') ? tsxBindings(root) : undefined
   if (loader || /\b(?:import|require)\s*(?:\/\*|\()/.test(text)) nodeTypes.push('call_expression')
-  for (const node of root.descendantsOfType(nodeTypes)) {
+  for (const node of root.descendantsOfType(nodeTypes).filter(isNode)) {
     let kind: ReferenceKind = 'import'
     let source = node.childForFieldName('source')
     if (node.type === 'call_expression') {
       const fn = node.childForFieldName('function')?.text
       const custom = fn !== 'import' && fn !== 'require'
       if (custom && (!fn || !loader?.(node, fn))) continue
-      const args = node.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment')
+      const args = node.childForFieldName('arguments')?.namedChildren.filter(isNode).filter(n => n.type !== 'comment')
       if (!args?.length || (fn === 'require' && args.length !== 1)) continue
       if (custom && (args.length !== 2 || args[1].text !== 'import.meta.url')) continue
       source = args[0]
@@ -85,31 +83,18 @@ function scriptImports(root: Node, offset: number): ImportSite[] {
       const clause = node.firstNamedChild
       const names = clause?.type === 'import_clause' && clause.namedChildCount === 1
         ? clause.firstNamedChild : clause
-      const items = names?.namedChildren.filter(n => n.type !== 'comment') || []
+      const items = names?.namedChildren.filter(isNode).filter(n => n.type !== 'comment') || []
       const modifier = node.children[1]
       if (modifier?.type === 'type' || (modifier?.type === 'ERROR' && modifier.text === 'type')
         || (items.length && items.every(n => n.firstChild?.type === 'type'))) {
         kind = 'type_import'
       } else if (node.type === 'export_statement') kind = 're_export'
     }
-    if (!source || source.hasError() || !['string', 'template_string'].includes(source.type)) continue
-    if (source.namedChildren.some(n => n.type === 'template_substitution')) continue
+    if (!source || source.hasError || !['string', 'template_string'].includes(source.type)) continue
+    if (source.namedChildren.filter(isNode).some(n => n.type === 'template_substitution')) continue
     const spec = source.text.slice(1, -1)
     if (!spec || spec.includes('\\')) continue
-    const site: ImportSite = { spec, kind, line: node.startPosition.row + offset + 1 }
-    if (kind === 'import') {
-      // Keep original names through aliases. A value binding is not proof of a call.
-      const symbols = node.descendantsOfType('import_specifier').flatMap(item => {
-        const name = item.childForFieldName('name')
-        if (!name || item.firstChild?.type === 'type') return []
-        if (constructors.has((item.childForFieldName('alias') || name).text)) site.constructed = true
-        return [name.text]
-      })
-      const binding = node.firstNamedChild?.firstNamedChild
-      if (binding?.type === 'identifier') symbols.unshift(binding.text)
-      if (symbols.length) site.symbols = symbols.slice(0, 12)
-    }
-    sites.push(site)
+    sites.push({ spec, kind, line: node.startPosition.row + offset + 1 })
   }
   return sites
 }
@@ -118,21 +103,21 @@ function pythonImports(root: Node, initializer: boolean): ImportSite[] {
   const sites: ImportSite[] = []
   // Only literal, top-level __all__ lists/tuples provide static export names.
   let exported: Set<string> | undefined
-  if (initializer) for (const statement of root.namedChildren) {
+  if (initializer) for (const statement of root.namedChildren.filter(isNode)) {
     const assignment = statement.firstNamedChild
     if (statement.type !== 'expression_statement' || assignment?.type !== 'assignment'
       || assignment.childForFieldName('left')?.text !== '__all__') continue
     exported = new Set<string>()
     const value = assignment.childForFieldName('right')
     if (!value || !['list', 'tuple'].includes(value.type)) continue
-    for (const item of value.namedChildren) {
+    for (const item of value.namedChildren.filter(isNode)) {
       const match = item.type === 'string' && item.text.match(/^(['"])(\w+)\1$/)
       if (match) exported.add(match[2])
     }
   }
-  for (const node of root.descendantsOfType(['import_statement', 'import_from_statement'])) {
+  for (const node of root.descendantsOfType(['import_statement', 'import_from_statement']).filter(isNode)) {
     const base = node.childForFieldName('module_name')
-    for (const child of node.namedChildren) {
+    for (const child of node.namedChildren.filter(isNode)) {
       if (child.id === base?.id || child.type === 'comment') continue
       const name = child.type === 'aliased_import' ? child.childForFieldName('name') : child
       if (!name || !['dotted_name', 'wildcard_import'].includes(name.type)) continue
@@ -148,7 +133,7 @@ function pythonImports(root: Node, initializer: boolean): ImportSite[] {
 
 function rustImports(root: Node): ImportSite[] {
   const sites: ImportSite[] = []
-  for (const node of root.descendantsOfType(['mod_item', 'use_declaration'])) {
+  for (const node of root.descendantsOfType(['mod_item', 'use_declaration']).filter(isNode)) {
     const scope: string[] = []
     for (let p = node.parent; p; p = p.parent) {
       const name = p.type === 'mod_item' && p.childForFieldName('name')
@@ -161,7 +146,7 @@ function rustImports(root: Node): ImportSite[] {
       }
       continue
     }
-    const kind = node.namedChildren.some(n => n.type === 'visibility_modifier') ? 're_export' : 'import'
+    const kind = node.namedChildren.filter(isNode).some(n => n.type === 'visibility_modifier') ? 're_export' : 'import'
     function visit(part: Node | null, prefix: string) {
       if (!part || part.type === 'line_comment' || part.type === 'block_comment') return
       if (part.type === 'use_as_clause') return visit(part.childForFieldName('path'), prefix)
@@ -170,7 +155,7 @@ function rustImports(root: Node): ImportSite[] {
         return visit(part.childForFieldName('list'), base ? prefix + base + '::' : prefix)
       }
       if (part.type === 'use_list') {
-        for (const item of part.namedChildren) visit(item, prefix)
+        for (const item of part.namedChildren.filter(isNode)) visit(item, prefix)
         return
       }
       const spec = (prefix + part.text).replace(/\s/g, '').replace(/::(?:self|\*)$/, '')
@@ -182,73 +167,46 @@ function rustImports(root: Node): ImportSite[] {
 }
 
 function jvmImports(root: Node, declarations: Set<string>): ImportSite[] {
-  const top = root.namedChildren
+  const top = root.namedChildren.filter(isNode)
   const pkg = top.find(n => n.type === 'package_declaration' || n.type === 'package_header')?.firstNamedChild?.text
   for (const declaration of top) {
     if (!/^(class|interface|annotation_type|enum|record|object|function|property)_declaration$/.test(declaration.type)) continue
     const name = declaration.childForFieldName('name')
-      ?? declaration.namedChildren.find(n => n.type === 'type_identifier' || n.type === 'simple_identifier')
-      ?? declaration.namedChildren.find(n => n.type === 'variable_declaration')?.firstNamedChild
+      ?? declaration.namedChildren.filter(isNode).find(n => n.type === 'type_identifier' || n.type === 'simple_identifier')
+      ?? declaration.namedChildren.filter(isNode).find(n => n.type === 'variable_declaration')?.firstNamedChild
     if (name) declarations.add(pkg ? pkg + '.' + name.text : name.text)
   }
-  return root.descendantsOfType(['import_header', 'import_declaration']).flatMap(node => {
+  return root.descendantsOfType(['import_header', 'import_declaration']).filter(isNode).flatMap(node => {
     const name = node.firstNamedChild?.text
     if (!name) return []
-    const wildcard = node.namedChildren.some(n => n.type === 'asterisk' || n.type === 'wildcard_import')
+    const wildcard = node.namedChildren.filter(isNode).some(n => n.type === 'asterisk' || n.type === 'wildcard_import')
     return [{ spec: name + (wildcard ? '.*' : ''), line: node.startPosition.row + 1, kind: 'import' as const }]
   })
 }
 
-export type GoEntry = 'main' | 'listener' | 'signal'
-
-// These standard-library call sites are ordering hints, never a service label.
-// Require an actual main declaration, not a filename, comment or method.
-function goEntry(root: Node, imports: Node[]): GoEntry | undefined {
-  const top = root.namedChildren
-  if (!top.some(n => n.type === 'package_clause' && n.firstNamedChild?.text === 'main')) return
-  const main = top.find(n => n.type === 'function_declaration' && n.childForFieldName('name')?.text === 'main'
-    && !n.childForFieldName('result') && !n.childForFieldName('type_parameters')
-    && n.childForFieldName('parameters')?.namedChildren.every(p => p.type === 'comment')
-    && n.childForFieldName('body') && !n.hasError())
-  if (!main) return
-  const bindings = new Map<string, string>()
-  for (const node of imports) {
-    const spec = node.childForFieldName('path')?.text.slice(1, -1)
-    if (spec) bindings.set(node.childForFieldName('name')?.text ?? spec.split('/').pop()!, spec)
-  }
-  let entry: GoEntry = 'main'
-  for (const call of main.descendantsOfType('call_expression')) {
-    const fn = call.childForFieldName('function')
-    if (fn?.type !== 'selector_expression') continue
-    const pkg = bindings.get(fn.childForFieldName('operand')?.text || '')
-    const field = fn.childForFieldName('field')?.text || ''
-    if ((pkg === 'net' && field === 'Listen') || (pkg === 'net/http' && /^(?:ListenAndServe|Serve)(?:TLS)?$/.test(field))) return 'listener'
-    if (pkg === 'os/signal' && (field === 'Notify' || field === 'NotifyContext')) entry = 'signal'
-  }
-  return entry
-}
-
 /** Retain only strings and positions, never syntax nodes. */
-export function extractImports(file: string, content: string, declarations = new Set<string>(), goMains?: Map<string, GoEntry>): ImportSite[] {
+export function extractImports(file: string, content: string, outline: OutlineSymbol[], declarations?: Set<string>): ImportSite[] {
   const component = /\.(?:vue|svelte)$/i.test(file)
   const grammar = component ? 'typescript' : detectGrammarForPath(file)
   const lang = getLoadedGrammar(grammar)
   if (!lang) throw new Error('Missing grammar for ' + file)
   const jvm = grammar === 'java' || grammar === 'kotlin'
-  if (!jvm && !(grammar === 'go' && content.includes('main')) && !/\b(?:import|require|export|mod|use)\b/.test(content)) return []
   const parser = new Parser()
   parser.setLanguage(lang)
   function parse(text: string, offset = 0): ImportSite[] {
     const tree = parser.parse(text)
+    if (!tree) throw new Error('Failed to parse ' + file)
     try {
       const root = tree.rootNode
+      for (const symbol of extractOutlineFromTree(root, 'identifiers')) {
+        outline.push({ ...symbol, line: symbol.line + offset })
+      }
+      if (!declarations) return []
       if (jvm) return jvmImports(root, declarations)
       if (grammar === 'python') return pythonImports(root, /(?:^|\/)__init__\.py$/.test(file))
       if (grammar === 'rust') return rustImports(root)
       if (grammar === 'go') {
-        const imports = root.descendantsOfType('import_spec')
-        const entry = goEntry(root, imports)
-        if (entry) goMains?.set(file, entry)
+        const imports = root.descendantsOfType('import_spec').filter(isNode)
         return imports.flatMap(node => {
           const source = node.childForFieldName('path')
           return source ? [{ spec: source.text.slice(1, -1), kind: 'import' as const, line: source.startPosition.row + 1 }] : []

@@ -5,9 +5,9 @@ import type { VisibleCardItem } from './types'
 
 const ACCENT_CYCLE = ['#4f46e5', '#0284c7', '#059669', '#d97706', '#7c3aed']
 
-export function useReaderSegments({ baseSegments, symbolIndex, lines, foldRanges, visibleLineSet }: {
+export function useReaderSegments({ baseSegments, symbolIndex, lines, foldRanges, visibleLineSet, showNotes }: {
   baseSegments: CodeSegment[] | undefined; symbolIndex: ReturnType<typeof extractFileSymbols> | null
-  lines: string[]; foldRanges: Map<number, number>; visibleLineSet: Set<number>
+  lines: string[]; foldRanges: Map<number, number>; visibleLineSet: Set<number>; showNotes: boolean
 }) {
   const enrichedSegments = useMemo(() => {
     const rawSegs = baseSegments
@@ -110,17 +110,17 @@ export function useReaderSegments({ baseSegments, symbolIndex, lines, foldRanges
     return out
   }, [enrichedSegments, visibleLineSet, lines])
 
-  // Map each line number -> its segment's accent color so left code lines carry a native 120fps right-edge color bar
   const lineAccentByLine = useMemo(() => {
-    const map = new Map<number, { segKey: string; color: string }>()
+    if (!showNotes || !visibleCards.length) return
+    const map = new Map<number, string>()
     for (const item of visibleCards) {
       if (item.seg.importance === 'trivial' && !item.seg.pending) continue
       for (let ln = item.seg.startLine; ln <= item.seg.endLine; ln++) {
-        map.set(ln, { segKey: item.segKey, color: item.accentColor })
+        map.set(ln, item.accentColor)
       }
     }
     return map
-  }, [visibleCards])
+  }, [showNotes, visibleCards])
 
-  return { enrichedSegments, visibleCards, lineAccentByLine }
+  return { visibleCards, lineAccentByLine }
 }

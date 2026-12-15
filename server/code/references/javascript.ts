@@ -139,27 +139,7 @@ export function javascriptResolver(index: RepoIndex) {
     return selected
   }
 
-  function candidate(base: string): Target | undefined {
-    const exact = indexedFile(index, base)
-    if (exact) return exact
-    const ext = path.extname(base)
-    const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.vue', '.svelte']
-    const swaps: Record<string, string[]> = { '.js': ['.ts', '.tsx'], '.jsx': ['.tsx'], '.mjs': ['.mts'], '.cjs': ['.cts'] }
-    for (const replacement of swaps[ext] || []) {
-      const found = indexedFile(index, base.slice(0, -ext.length) + replacement)
-      if (found) return found
-    }
-    for (const suffix of extensions) {
-      const found = indexedFile(index, base + suffix)
-      if (found) return found
-    }
-    if (index.directories.has(base)) {
-      for (const suffix of extensions) {
-        const found = indexedFile(index, path.join(base, 'index' + suffix))
-        if (found) return found
-      }
-    }
-  }
+  const candidate = (base: string) => javascriptCandidate(base, file => indexedFile(index, file), dir => index.directories.has(dir))
 
   return (file: string, { spec, kind }: ImportSite): Target | undefined => {
     if (spec.startsWith('.') && /^\.{1,2}(?:\/|$)/.test(spec)) return candidate(path.join(path.dirname(file), spec))
@@ -210,5 +190,27 @@ export function javascriptResolver(index: RepoIndex) {
     }
     // A published entry may only exist after compilation. Keep this a package-level fact.
     if (!sub || data.exports !== undefined) return { path: dir, target: 'package' }
+  }
+}
+
+export function javascriptCandidate<T>(base: string, find: (file: string) => T | undefined, directory: (dir: string) => boolean): T | undefined {
+  const exact = find(base)
+  if (exact) return exact
+  const ext = path.extname(base)
+  const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.vue', '.svelte']
+  const swaps: Record<string, string[]> = { '.js': ['.ts', '.tsx'], '.jsx': ['.tsx'], '.mjs': ['.mts'], '.cjs': ['.cts'] }
+  for (const replacement of swaps[ext] || []) {
+    const found = find(base.slice(0, -ext.length) + replacement)
+    if (found) return found
+  }
+  for (const suffix of extensions) {
+    const found = find(base + suffix)
+    if (found) return found
+  }
+  if (directory(base)) {
+    for (const suffix of extensions) {
+      const found = find(path.join(base, 'index' + suffix))
+      if (found) return found
+    }
   }
 }

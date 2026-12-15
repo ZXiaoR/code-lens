@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { analyzeFileStream, askAboutBlock, generateAtlas } from '../web/src/api/client.ts'
+import { analyzeFileStream, askAboutBlock } from '../web/src/api/client.ts'
 
 const frame = event => `data: ${JSON.stringify(event)}\n\n`
 test('frontend refuses incomplete streams, reports server errors, and accepts completed streams', async t => {
@@ -23,7 +23,6 @@ test('frontend passes AbortSignal for every task kind and stops reading failed s
     return new Response('{}')
   })
   await askAboutBlock({ path: 'main.ts' }, controller.signal)
-  await generateAtlas('test', true, controller.signal)
   let cancelled = false
   t.mock.method(globalThis, 'fetch', async (_, options) => {
     assert.equal(options.signal, controller.signal)
@@ -34,5 +33,5 @@ test('frontend passes AbortSignal for every task kind and stops reading failed s
   })
   await assert.rejects(analyzeFileStream('main.ts', 'test', false, { signal: controller.signal, onEvent() {} }), /failed/)
   assert.equal(cancelled, true)
-  assert.equal(calls, 2)
+  assert.equal(calls, 1)
 })

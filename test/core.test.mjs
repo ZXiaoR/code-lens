@@ -4,8 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { analyzeSourceAstSync, warmAstForPath } from '../server/code/ast.ts'
-import { hashContent, readCache, writeCache } from '../server/storage/cache.ts'
-import { applySemanticSections, chunkSourceIntoBlocks, extractAtomicUnits, isAnnotationAlignedToAtoms } from '../server/code/chunker.ts'
+import { chunkSourceIntoBlocks, isAnnotationAlignedToAtoms } from '../server/code/chunker.ts'
 import { createAsyncQueue } from '../server/llm/queue.ts'
 import { formatOllamaHttpError } from '../server/llm/ollama-client.ts'
 import {
@@ -153,21 +152,6 @@ test('resolveSymbolTarget resolves Go go.mod subpackages, Go sibling files, and 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
-})
-
-test('cache read/write sanitizes slash-containing model names without ENOENT', () => {
-  const fakeHash = hashContent(`__unit_test_${Date.now()}_${Math.random()}`)
-  const slashModel = 'modelscope.cn/Qwen/Qwen3-14B-GGUF:Q4_K_M'
-  writeCache(fakeHash, slashModel, { summary: 'ok', segments: [] })
-  const got = readCache(fakeHash, slashModel)
-  assert.equal(got?.summary, 'ok')
-  // Clean up test cache file
-  const safeFile = path.join(
-    os.homedir(),
-    '.code-lens-cache',
-    `${fakeHash}-${slashModel.replace(/[^a-zA-Z0-9._-]/g, '_')}.json`,
-  )
-  if (fs.existsSync(safeFile)) fs.unlinkSync(safeFile)
 })
 
 test('createAsyncQueue serializes FIFO tasks and immediately cancels queued tasks on abort', async () => {
@@ -351,18 +335,15 @@ test('chunkSourceIntoBlocks splits TypeScript classes strictly by atomic complet
     'prompt() block must keep TS overload signatures attached to its implementation',
   )
 
-  // Semantic grouping guardrails: refuses to merge across class boundary or merge two heavy core methods, and validates atom alignment
-  const atoms = extractAtomicUnits(cls)
-  const merged = applySemanticSections(cls, atoms, [{ from: 1, to: atoms.length }])
-  assert.ok(merged.length >= 2, 'guardrails must prevent merging heavy continue() with thin methods indefinitely')
-  assert.equal(isAnnotationAlignedToAtoms(merged, cls), true)
+  const total = blocks.filter(block => !block.localNote).length
+  assert.equal(isAnnotationAlignedToAtoms(blocks, cls, 'file.ts', total), true)
   assert.equal(
     isAnnotationAlignedToAtoms(
       [
         { startLine: 1, endLine: 30 },
         { startLine: 31, endLine: cls.length },
       ],
-      cls,
+      cls, 'file.ts', total,
     ),
     false,
     'mid-method cut must be rejected by isAnnotationAlignedToAtoms',

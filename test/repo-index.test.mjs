@@ -4,9 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { buildRepoIndex } from '../server/code/repo-index.ts'
+import { scanReferences } from '../server/code/references/graph.ts'
 import { scanRepoStatic } from '../server/code/repo-scan.ts'
 import { scanTree } from '../server/code/tree.ts'
-import { atlasPrompt, moduleBatches } from '../server/analysis/atlas-prompt.ts'
 
 function setup(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-index-'))
@@ -70,22 +70,20 @@ test('one tree and index include deep sources, config, package boundaries and ne
   assert.equal(index.files.get(pkg + '/nested/src/lib.rs').packageDir, pkg + '/nested')
   assert.equal(index.manifests.length, 3)
   assert.deepEqual(index.configs, [pkg + '/tsconfig.base.json'])
-  assert.deepEqual(index.directories.get(pkg), { fileCount: 6, sourceCount: 3, testCount: 1 })
+  assert.ok(index.directories.has(pkg))
+  assert.equal(index.testCount, 4)
   assert.deepEqual([...index.sources].sort(), [pkg + '/nested/src/lib.rs', main])
   const info = scanRepoStatic(index)
   assert.deepEqual(info.importScan, { scanned: 2, tests: 4, unsupported: 0, oversized: 0, unreadable: 0 })
-  assert.deepEqual(info.subPackages.map(p => p.dir), [pkg])
-  assert.equal(info.entrypoints[0].path, main)
-  assert.equal(info.totalFiles, index.files.size)
-  assert.equal(info.totalCodeFiles, 6)
-  assert.equal(info.repoHash, scanRepoStatic(root).repoHash)
+  assert.equal(info.home.totalCodeFiles, 6)
+  assert.equal(info.home.repoHash, scanRepoStatic(root).home.repoHash)
   write('dist/another.js')
   assert.equal(buildRepoIndex(root).fingerprint, index.fingerprint)
   write(main, 'export const start = 43')
   assert.notEqual(buildRepoIndex(root).fingerprint, index.fingerprint)
 })
 
-test('all packages remain available for analysis when the model context is limited', t => {
+test('workspace summary considers dependencies even after the first 30 packages', t => {
   const { root, write } = setup(t)
   for (let i = 0; i < 32; i++) {
     const pkg = 'pkg-' + String(i).padStart(2, '0')
@@ -94,22 +92,15 @@ test('all packages remain available for analysis when the model context is limit
     write('packages/' + pkg + '/src/index.ts')
   }
   const info = scanRepoStatic(root)
-  assert.equal(info.subPackages.length, 32)
-  assert.ok(info.coreModules.some(m => m.path === 'packages/pkg-31'))
-  const packages = moduleBatches(info).flatMap(batch => {
-    const { userContent } = atlasPrompt(info, batch, false)
-    return JSON.parse(userContent.split('\n').at(-1)).modules.flatMap(m => m.packages)
-  })
-  assert.deepEqual(packages.map(p => p.dir).sort(), info.subPackages.map(p => p.dir).sort())
-  assert.ok(packages.some(p => p.description === 'pkg-31'))
+  assert.match(info.home.summary, /包含 pkg-31（pkg-31）/)
 })
 
-test('imports past 320 files participate, including explicit test imports, but unrelated tests, ignored paths, oversized and unindexed targets do not', t => {
+test('imports past 320 files participate, including explicit test imports, while ignored and oversized files do not', t => {
   const { root, write } = setup(t)
   for (let i = 0; i < 400; i++) write('app/source-' + i + '.ts', 'export const item = 1')
   write('app/z.ts', 'import "../core/run.js"\nimport "../dist/output"\nimport "../other/test.spec.ts"')
   write('app/tests/test.ts', 'import "../../other/main"')
-  write('app/huge.js', 'import "../other/main"\n' + ' '.repeat(161 * 1024))
+  write('app/huge.js', 'import "../other/main"\n' + ' '.repeat(512 * 1024))
   write('dist/output.ts')
   write('core/run.ts', 'export function run() {}')
   write('other/test.spec.ts')
@@ -120,13 +111,27 @@ test('imports past 320 files participate, including explicit test imports, but u
   write('app/z.ts', 'import "../core/run.js"\nimport "../other/late"\nimport "../dist/output"\nimport "../other/test.spec.ts"')
   const info = scanRepoStatic(index)
   assert.deepEqual(info.importScan, { scanned: 405, tests: 1, unsupported: 0, oversized: 1, unreadable: 0 })
-  assert.equal(info.totalCodeFiles, 407)
-  assert.deepEqual(info.moduleEdges, [
-    { from: 'app', to: 'core', count: 1, kinds: ['import'],
-      examples: [{ from: 'app/z.ts', to: 'core/run.ts', target: 'file', line: 1, kind: 'import' }] },
-    { from: 'app', to: 'other', count: 1, kinds: ['import'],
-      examples: [{ from: 'app/z.ts', to: 'other/test.spec.ts', target: 'file', line: 4, kind: 'import' }] },
+  assert.equal(info.home.totalCodeFiles, 407)
+  function targets(snapshot) {
+    const files = []
+    scanReferences(snapshot, [], (from, site, target) => { if (target) files.push(target.path) })
+    return files.sort()
+  }
+  assert.deepEqual(targets(index), ['core/run.ts', 'other/test.spec.ts'])
+  assert.deepEqual(targets(buildRepoIndex(root)), ['core/run.ts', 'other/late.ts', 'other/test.spec.ts'])
+})
+
+test('reference scans include imports at the end of a 512 KiB source and skip larger files', t => {
+  const { root, write } = setup(t)
+  const source = '\nimport "./target.js"'.padStart(512 * 1024)
+  write('accepted.ts', source)
+  write('oversize.ts', source + '\n')
+  write('target.ts', 'export const id = 1')
+  const info = scanRepoStatic(root)
+  assert.equal(info.importScan.oversized, 1)
+  const sites = []
+  scanReferences(buildRepoIndex(root), [], (from, site, target) => sites.push([from, target?.path, site.line]))
+  assert.deepEqual(sites, [
+    ['accepted.ts', 'target.ts', 2],
   ])
-  assert.ok(!info.coreModules.some(m => m.keyFiles.includes('app/tests/test.ts')))
-  assert.equal(scanRepoStatic(root).moduleEdges.find(e => e.to === 'other').count, 2)
 })

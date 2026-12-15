@@ -37,7 +37,6 @@ export function CodeReader({
   canAnalyzeSection,
   analyzingStartLine,
 }: CodeReaderProps) {
-  const readerRef = useRef<HTMLElement>(null)
   const mdRef = useRef<HTMLElement>(null)
   const handledJumpSeq = useRef<number | null>(null)
   const [showNotes, setShowNotes] = useState(true)
@@ -54,19 +53,37 @@ export function CodeReader({
   const [searchFocusSeq, setSearchFocusSeq] = useState(0)
   const [searchMatches, setSearchMatches] = useState<SearchMatchState>(EMPTY_SEARCH_MATCHES)
 
-  const { lines, symbolIndex, highlightedLines, indentGuides, baseSegments } = useReaderSource(file)
-  const { foldRanges, foldedLines, setFoldedLines, visibleLineSet, topLevelFoldStarts, unfoldRange,
+  const isMarkdown = !!file && isMarkdownPath(file.path)
+  const preview = isMarkdown && mdMode === 'preview'
+  const { lines, symbolIndex, highlightedLines, indentGuides, baseSegments } = useReaderSource(preview ? null : file)
+  const { foldRanges, foldedLines, visibleLineSet, unfoldRange,
     toggleLineFold, canFoldAny, isAllFolded, toggleFoldAll } = useReaderFolding(file, lines, baseSegments)
-  const { enrichedSegments, visibleCards, lineAccentByLine } = useReaderSegments({ baseSegments, symbolIndex, lines, foldRanges, visibleLineSet })
+  const { visibleCards, lineAccentByLine } = useReaderSegments({ baseSegments, symbolIndex, lines, foldRanges, visibleLineSet, showNotes })
   const activeLinkedKey = hoveredCardKey || codeHoveredSegKey || selectedSegKey
   const activeCardItem = useMemo(
     () => (activeLinkedKey ? visibleCards.find((c) => c.segKey === activeLinkedKey) ?? null : null),
     [activeLinkedKey, visibleCards],
   )
 
-  const { splitRef, codePaneRef, railRef, cardElsRef, registerCardEl, registerBadgeEl, connectorGeom, scheduleMeasureConnector } = useConnectorGeometry({
+  const {
+    splitRef,
+    codePaneRef,
+    railRef,
+    svgRef,
+    bracketRef,
+    connectorRef,
+    dotRef,
+    cardElsRef,
+    registerCardEl,
+    registerBadgeEl,
+    connectorGeom,
+    scheduleMeasureConnector,
+  } = useConnectorGeometry({
     filePath: file?.path, showNotes, visibleCards, hoveredKeyLine, highlightRange, activeCardItem, noteWidth, foldedLines, qaBySeg, openAskKey,
   })
+  const scrollQuietUntilRef = useRef(0)
+  const lastMousePosRef = useRef<{ x: number; y: number } | null>(null)
+
   const scrollToLine = useCallback(
     (targetLine: number, smooth = true) => {
       unfoldRange(targetLine, targetLine)
@@ -74,8 +91,11 @@ export function CodeReader({
         setHighlightRange({ start: targetLine, end: targetLine })
       }
       requestAnimationFrame(() => {
-        const el = codePaneRef.current?.querySelector<HTMLElement>(`[data-line="${targetLine}"]`)
-        el?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'center' })
+        const pane = codePaneRef.current
+        const savedLeft = pane?.scrollLeft ?? 0
+        const el = pane?.querySelector<HTMLElement>(`[data-line="${targetLine}"]`)
+        el?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'center', inline: 'nearest' })
+        if (pane && pane.scrollLeft !== savedLeft) pane.scrollLeft = savedLeft
       })
     },
     [unfoldRange],
@@ -140,11 +160,10 @@ export function CodeReader({
     }
   }
 
-  const isMarkdown = useMemo(() => (file ? isMarkdownPath(file.path) : false), [file?.path])
   const renderedMarkdown = useMemo(() => {
-    if (!file || !isMarkdown || mdMode !== 'preview') return ''
+    if (!file || !preview) return ''
     return renderMarkdownHtml(file.content)
-  }, [file, isMarkdown, mdMode])
+  }, [file, preview])
 
   const handleMarkdownClick = (e: MouseEvent<HTMLElement>) => {
     const target = e.target as HTMLElement
@@ -176,6 +195,8 @@ export function CodeReader({
   useEffect(() => {
     if (mdRef.current) mdRef.current.scrollTop = 0
     handledJumpSeq.current = null
+    scrollQuietUntilRef.current = 0
+    lastMousePosRef.current = null
     setHighlightRange(null)
     setHoveredCardKey(null)
     setCodeHoveredSegKey(null)
@@ -185,6 +206,57 @@ export function CodeReader({
     setSearchOpen(false)
     setSearchMatches(EMPTY_SEARCH_MATCHES)
   }, [file?.path])
+
+  useEffect(() => {
+    const el = codePaneRef.current
+    if (!el || preview) return
+
+    let lockedAxis: 'x' | 'y' | null = null
+    let lastWheelTs = 0
+
+    const onWheel = (e: globalThis.WheelEvent) => {
+      if (e.ctrlKey || e.metaKey || !e.cancelable) return
+      if (el.scrollWidth <= el.clientWidth + 1) return
+
+      let dx = e.deltaX
+      let dy = e.deltaY
+      if (e.shiftKey && dx === 0 && dy !== 0) {
+        dx = dy
+        dy = 0
+      }
+      if (dx === 0 && dy === 0) return
+
+      if (e.deltaMode === 1) {
+        dx *= 20
+        dy *= 20
+      } else if (e.deltaMode === 2) {
+        dx *= el.clientWidth
+        dy *= el.clientHeight
+      }
+
+      const now = e.timeStamp || performance.now()
+      if (now - lastWheelTs > 140 || lockedAxis === null) {
+        lockedAxis = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'x' : 'y'
+      } else if (lockedAxis === 'y' && Math.abs(dx) > Math.abs(dy) * 2.4 && Math.abs(dx) > 10) {
+        lockedAxis = 'x'
+      } else if (lockedAxis === 'x' && Math.abs(dy) > Math.abs(dx) * 2.4 && Math.abs(dy) > 10) {
+        lockedAxis = 'y'
+      }
+      lastWheelTs = now
+
+      e.preventDefault()
+      if (lockedAxis === 'y') {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        el.scrollTop = Math.max(0, Math.min(maxTop, el.scrollTop + dy))
+      } else {
+        const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth)
+        el.scrollLeft = Math.max(0, Math.min(maxLeft, el.scrollLeft + dx))
+      }
+    }
+
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [file?.path, preview])
 
   useEffect(() => {
     if (isMarkdown && statusKind === 'loading') {
@@ -215,18 +287,21 @@ export function CodeReader({
     setHighlightRange(togglingOff ? null : { start, end })
     if (!togglingOff) {
       requestAnimationFrame(() => {
-        const el = codePaneRef.current?.querySelector<HTMLElement>(`[data-line="${start}"]`)
-        el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        const pane = codePaneRef.current
+        const savedLeft = pane?.scrollLeft ?? 0
+        const el = pane?.querySelector<HTMLElement>(`[data-line="${start}"]`)
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+        if (pane && pane.scrollLeft !== savedLeft) pane.scrollLeft = savedLeft
       })
     }
   }
 
-  const hasNotes = enrichedSegments.length > 0
+  const hasNotes = Boolean(baseSegments?.length)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
-        if (file && (!isMarkdown || mdMode === 'source')) {
+        if (file && !preview) {
           e.preventDefault()
           setSearchOpen(true)
           setSearchFocusSeq((n) => n + 1)
@@ -260,20 +335,17 @@ export function CodeReader({
 
       if (e.key === '/' && file) {
         e.preventDefault()
-        if (isMarkdown && mdMode === 'preview') setMdMode('source')
+        if (preview) setMdMode('source')
         setSearchOpen(true)
         setSearchFocusSeq((n) => n + 1)
         return
       }
 
+      if (preview) return
       const lower = e.key.toLowerCase()
       if (lower === 'f' && canFoldAny) {
         e.preventDefault()
-        setFoldedLines((prev) =>
-          topLevelFoldStarts.every((ln) => prev.has(ln))
-            ? new Set()
-            : new Set(topLevelFoldStarts),
-        )
+        toggleFoldAll()
       } else if (lower === 'n' && hasNotes) {
         e.preventDefault()
         setShowNotes((v) => !v)
@@ -282,11 +354,11 @@ export function CodeReader({
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [topLevelFoldStarts, canFoldAny, hasNotes, file, isMarkdown, mdMode])
+  }, [toggleFoldAll, canFoldAny, hasNotes, file, preview])
 
   if (!file) {
     return (
-      <main ref={readerRef} className="reader">
+      <main className="reader">
         <div className="empty-state">
           <h2>从左侧任选一个源码文件</h2>
           <p>
@@ -297,11 +369,11 @@ export function CodeReader({
     )
   }
 
-  const reading = getReadingProgress(file, enrichedSegments)
+  const reading = getReadingProgress(file)
   const { ann, totalCount, completedCount } = reading
 
   return (
-    <main ref={readerRef} className={`reader is-file-view ${isDragging ? 'resizing' : ''}`}>
+    <main className={`reader is-file-view ${isDragging ? 'resizing' : ''}`}>
       <div
         className="file-card is-split-card"
         style={{ '--note-width': `${noteWidth}px` } as CSSProperties}
@@ -315,7 +387,7 @@ export function CodeReader({
           <ReaderOverview ann={ann} cached={file.cached} totalCount={totalCount} completedCount={completedCount} onJump={scrollToLine} />
 
           <FileSearchBar
-            open={searchOpen && (!isMarkdown || mdMode === 'source')}
+            open={searchOpen && !preview}
             focusSeq={searchFocusSeq}
             filePath={file.path}
             offsetForNotes={Boolean(showNotes && hasNotes)}
@@ -327,7 +399,7 @@ export function CodeReader({
           />
         </div>
 
-        {isMarkdown && mdMode === 'preview' ? (
+        {preview ? (
           <article
             ref={mdRef}
             className="md-body is-scrollable-md"
@@ -337,16 +409,27 @@ export function CodeReader({
         ) : (
           <div
             ref={splitRef}
-            className={`editor-split ${showNotes && hasNotes ? 'with-notes' : 'code-only'}`}
+            className="editor-split"
           >
             <div
               ref={codePaneRef}
               className="continuous-code-pane"
               style={{ '--indent-unit': indentGuides.unit } as CSSProperties}
               onClick={handleCodeClick}
-              onScroll={scheduleMeasureConnector}
+              onScroll={() => {
+                scrollQuietUntilRef.current = performance.now() + 140
+                if (showNotes && hasNotes) scheduleMeasureConnector()
+              }}
               onMouseMove={(e) => {
                 if (!showNotes || visibleCards.length === 0) return
+                const prevPos = lastMousePosRef.current
+                lastMousePosRef.current = { x: e.clientX, y: e.clientY }
+                if (
+                  performance.now() < scrollQuietUntilRef.current ||
+                  (prevPos !== null && prevPos.x === e.clientX && prevPos.y === e.clientY)
+                ) {
+                  return
+                }
                 const row = (e.target as HTMLElement).closest<HTMLElement>('.code-line')
                 const ln = row ? Number(row.dataset.line) : 0
                 if (!ln) {
@@ -359,10 +442,13 @@ export function CodeReader({
                 const nextKey = hit ? hit.segKey : null
                 setCodeHoveredSegKey((prev) => (prev === nextKey ? prev : nextKey))
               }}
-              onMouseLeave={() => setCodeHoveredSegKey(null)}
+              onMouseLeave={() => {
+                lastMousePosRef.current = null
+                setCodeHoveredSegKey(null)
+              }}
             >
               <ReaderCodeRows {...{ lines, foldRanges, foldedLines, indentGuides, searchMatches, highlightRange, hoveredKeyLine,
-                activeCardItem, showNotes, hasNotes, lineAccentByLine, highlightedLines, toggleLineFold }} />
+                activeCardItem, lineAccentByLine, highlightedLines, toggleLineFold }} />
             </div>
 
             {showNotes && hasNotes && (
@@ -429,6 +515,7 @@ export function CodeReader({
 
             {connectorGeom && (
               <svg
+                ref={svgRef}
                 className={`guide-svg is-${connectorGeom.kind}`}
                 style={{ '--conn-color': connectorGeom.color } as CSSProperties}
                 width={connectorGeom.width}
@@ -436,9 +523,9 @@ export function CodeReader({
                 viewBox={`0 0 ${connectorGeom.width} ${connectorGeom.height}`}
                 aria-hidden="true"
               >
-                <path className="guide-bracket" d={connectorGeom.bracketPath} />
-                <path className="guide-connector" d={connectorGeom.connectorPath} />
-                <circle className="guide-dot" cx={connectorGeom.dotX} cy={connectorGeom.dotY} r="2.6" />
+                <path ref={bracketRef} className="guide-bracket" d={connectorGeom.bracketPath} />
+                <path ref={connectorRef} className="guide-connector" d={connectorGeom.connectorPath} />
+                <circle ref={dotRef} className="guide-dot" cx={connectorGeom.dotX} cy={connectorGeom.dotY} r="2.6" />
               </svg>
             )}
           </div>

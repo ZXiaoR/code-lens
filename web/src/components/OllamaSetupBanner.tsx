@@ -30,7 +30,7 @@ export function OllamaSetupBanner({
   const installCmd = 'brew install ollama'
 
   return (
-    <div className={`setup-banner ${isOffline ? 'is-offline' : 'is-empty'}`} role="status">
+    <div className={`setup-banner ${isOffline ? 'is-offline' : ''}`} role="status">
       <div className="setup-banner-left">
         <span className="setup-dot" aria-hidden="true" />
         <span className="setup-text">

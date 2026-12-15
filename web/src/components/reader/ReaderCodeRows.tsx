@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { memo, type ReactNode } from 'react'
 import { applySearchMarksToHtml } from '../../lib/highlight'
 import type { computeFileIndentGuides } from '../../lib/indentGuides'
 import type { SearchMatchState } from '../FileSearchBar'
@@ -6,11 +6,11 @@ import type { HoveredKeyLine } from '../MarginaliaCard'
 import type { HighlightRange, VisibleCardItem } from './types'
 import { CodeLineRow } from './CodeLineRow'
 
-export function ReaderCodeRows({ lines, foldRanges, foldedLines, indentGuides, searchMatches, highlightRange, hoveredKeyLine, activeCardItem,
-  showNotes, hasNotes, lineAccentByLine, highlightedLines, toggleLineFold }: {
+export const ReaderCodeRows = memo(function ReaderCodeRows({ lines, foldRanges, foldedLines, indentGuides, searchMatches, highlightRange, hoveredKeyLine, activeCardItem,
+  lineAccentByLine, highlightedLines, toggleLineFold }: {
   lines: string[]; foldRanges: Map<number, number>; foldedLines: Set<number>; indentGuides: ReturnType<typeof computeFileIndentGuides>
   searchMatches: SearchMatchState; highlightRange: HighlightRange | null; hoveredKeyLine: HoveredKeyLine | null; activeCardItem: VisibleCardItem | null
-  showNotes: boolean; hasNotes: boolean; lineAccentByLine: Map<number, { segKey: string; color: string }>; highlightedLines: string[]; toggleLineFold: (line: number) => void
+  lineAccentByLine?: Map<number, string>; highlightedLines: string[]; toggleLineFold: (line: number) => void
 }) {
   const rows: ReactNode[] = []
   let hiddenUntil = 0
@@ -71,7 +71,6 @@ export function ReaderCodeRows({ lines, foldRanges, foldedLines, indentGuides, s
               ? 'line-card-scope'
               : ''
 
-    const lineAccent = showNotes && hasNotes ? lineAccentByLine.get(lineNum) : undefined
     const lineRanges = searchMatches.rangesByLine.get(lineNum)
     const baseHtml = highlightedLines[i] ?? ''
     const rowHtml = lineRanges ? applySearchMarksToHtml(baseHtml, lineRanges) : baseHtml
@@ -86,10 +85,10 @@ export function ReaderCodeRows({ lines, foldRanges, foldedLines, indentGuides, s
         isFolded={isLineFolded}
         foldedHiddenCount={foldEnd ? foldEnd - lineNum : 0}
         rowClass={rowClass}
-        accentColor={lineAccent?.color}
+        accentColor={lineAccentByLine?.get(lineNum)}
         onToggleFold={toggleLineFold}
       />,
     )
   }
-  return rows
-}
+  return <div className="code-rows-track">{rows}</div>
+})

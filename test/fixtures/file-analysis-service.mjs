@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { hashContent } from '../../server/storage/cache.ts'
 import http from 'node:http'
 import { createRequestHandler } from '../../server/http/router.ts'
 import { prepareFileAnalysis } from '../../server/analysis/file-service.ts'
@@ -12,7 +13,7 @@ const source = Array.from({ length: 14 }, (_, i) => `export function work${i}(x:
 fs.writeFileSync(path.join(root, 'main.ts'), source)
 const nativeFetch = globalThis.fetch, calls = []
 let failure = false
-// Only the model is mocked; both transports use real HTTP and isolated disk caches.
+// Only the model is mocked; requests use real HTTP and isolated disk caches.
 globalThis.fetch = async (url, options) => {
   if (!String(url).endsWith('/api/chat')) return nativeFetch(url, options)
   options.signal?.throwIfAborted()
@@ -29,8 +30,8 @@ globalThis.fetch = async (url, options) => {
 const server = http.createServer(createRequestHandler({ initialRootDir: root, defaultModel: 'test', webDistDir: root }))
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const base = 'http://127.0.0.1:' + server.address().port
-async function analyze(stream, body = { path: 'main.ts' }) {
-  const response = await nativeFetch(base + (stream ? '/api/analyze-stream' : '/api/analyze'), {
+async function analyze(body = { path: 'main.ts' }) {
+  const response = await nativeFetch(base + '/api/analyze-stream', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   })
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
@@ -40,7 +41,11 @@ async function analyze(stream, body = { path: 'main.ts' }) {
   const last = events.at(-1)
   return { status: response.status, result: last.type === 'done' ? { cached: last.cached, annotation: last.annotation } : last, events }
 }
-const getFile = () => nativeFetch(base + '/api/file?path=main.ts&provider=test').then(r => r.json())
+const getFile = (file = 'main.ts', provider = 'test') =>
+  nativeFetch(base + '/api/file?' + new URLSearchParams({ path: file, provider })).then(r => r.json())
+const cachedPaths = (provider = 'test') => nativeFetch(base + '/api/tree?' + new URLSearchParams({ provider }))
+  .then(r => r.json()).then(tree => tree.cachedPaths.sort())
+const cacheDir = path.join(process.env.HOME, '.code-lens-cache')
 try {
   const scenario = process.argv[2]
   if (scenario === 'validation') {
@@ -52,79 +57,210 @@ try {
       [{ path: 'main.ts', mode: 'section', targetStartLine: 1.5 }, 400],
       [{ path: '../outside.ts' }, 404], [{ path: 'missing.ts' }, 404], [{ path: 'folder' }, 404], [{ path: 'huge.ts' }, 413],
     ]) {
-      const ordinary = await analyze(false, body), stream = await analyze(true, body)
-      assert.equal(ordinary.status, status)
+      const stream = await analyze(body)
       assert.equal(stream.status, status)
-      assert.deepEqual(ordinary.result, stream.result)
       assert.equal(stream.events.length, 0, 'Validation must happen before SSE headers')
     }
     assert.equal(calls.length, 0)
     failure = true
-    const ordinary = await analyze(false), stream = await analyze(true)
-    assert.equal(ordinary.status, 500)
+    const stream = await analyze()
     assert.equal(stream.result.type, 'error')
-    assert.equal(ordinary.result.error, stream.result.error)
-    assert.equal(calls.length, 2, 'Transport failures must not retry')
+    assert.match(stream.result.error, /503|model unavailable/)
+    assert.equal(calls.length, 1, 'Transport failures must not retry')
   } else if (scenario === 'cache') {
-    // Omitted mode/provider default identically on both transports.
-    const guide = await analyze(false)
+    const guide = await analyze()
     assert.equal(guide.result.annotation.overviewKind, 'quick')
     const count = calls.length
     assert.equal(count, 1)
-    const cached = await analyze(true)
+    const cached = await analyze()
     assert.equal(cached.result.cached, true)
     assert.deepEqual(cached.result.annotation, guide.result.annotation)
     assert.deepEqual(cached.events.map(event => event.type), ['done'])
     assert.equal(calls.length, count)
-    const forced = await analyze(true, { path: 'main.ts', force: true })
+    const forced = await analyze({ path: 'main.ts', force: true })
     assert.equal(forced.result.cached, false)
     assert.equal(calls.length, count + 1)
-    assert.deepEqual((await analyze(false)).result.annotation, forced.result.annotation)
+    assert.deepEqual((await analyze()).result.annotation, forced.result.annotation)
 
     const target = guide.result.annotation.segments.find(segment => segment.pending)
     const sectionBody = { path: 'main.ts', mode: 'section', targetStartLine: target.startLine }
-    const section = await analyze(false, sectionBody)
+    const section = await analyze(sectionBody)
     const sectionCount = calls.length
     assert.equal(section.result.annotation.segments.find(s => s.startLine === target.startLine).pending, undefined)
-    assert.equal((await analyze(true, sectionBody)).result.cached, true)
+    assert.equal((await analyze(sectionBody)).result.cached, true)
     assert.equal(calls.length, sectionCount)
-    const forcedSection = await analyze(true, { ...sectionBody, force: true })
+    const forcedSection = await analyze({ ...sectionBody, force: true })
     assert.equal(calls.length, sectionCount + 1)
     assert.equal(forcedSection.result.cached, false)
     assert.equal(forcedSection.result.annotation.completedCount, 1)
-    assert.equal((await analyze(false, sectionBody)).result.cached, true)
+    assert.equal((await analyze(sectionBody)).result.cached, true)
 
-    const full = await analyze(false, { path: 'main.ts', mode: 'full' })
+    const full = await analyze({ path: 'main.ts', mode: 'full' })
     assert.equal(full.result.annotation.complete, true)
     assert.equal(full.result.annotation.overviewKind, 'full')
     const fullCount = calls.length
-    assert.deepEqual((await analyze(true, { path: 'main.ts', mode: 'full' })).result.annotation, full.result.annotation)
+    assert.deepEqual((await analyze({ path: 'main.ts', mode: 'full' })).result.annotation, full.result.annotation)
     assert.equal(calls.length, fullCount)
-    const forcedFull = await analyze(true, { path: 'main.ts', mode: 'full', force: true })
+    const forcedFull = await analyze({ path: 'main.ts', mode: 'full', force: true })
     assert.equal(forcedFull.result.cached, false)
     assert.ok(calls.length > fullCount)
-    assert.equal((await analyze(false, { path: 'main.ts', mode: 'full' })).result.cached, true)
+    assert.equal((await analyze({ path: 'main.ts', mode: 'full' })).result.cached, true)
     assert.deepEqual((await getFile()).annotation, forcedFull.result.annotation)
     const usage = await nativeFetch(base + '/api/usage').then(r => r.json())
     assert.equal(usage.totalTokens, calls.length * 15, 'Cache hits and cumulative checkpoints must not double-count usage')
-    // Reuse across transports must still invalidate changed source.
+    // Cache reuse must still invalidate changed source.
     fs.appendFileSync(path.join(root, 'main.ts'), '\nexport function added(x: number) { return x * 100 }\n')
+    assert.deepEqual(await cachedPaths(), [])
     assert.equal((await getFile()).cached, false)
-    assert.equal((await analyze(true)).result.cached, false)
+    assert.equal((await analyze()).result.cached, false)
+    fs.writeFileSync(path.join(root, 'main.ts'), source)
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    assert.deepEqual((await getFile()).annotation, forcedFull.result.annotation)
+  } else if (scenario === 'isolation') {
+    const other = path.join(process.env.HOME, 'other')
+    fs.mkdirSync(other)
+    fs.writeFileSync(path.join(other, 'main.ts'), source)
+    fs.writeFileSync(path.join(root, 'copy.ts'), source)
+    const post = async (route, body) => {
+      const response = await nativeFetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) })
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    const first = (await analyze()).result.annotation
+    assert.equal((await getFile('copy.ts')).cached, false)
+    const copy = (await analyze({ path: 'copy.ts' })).result.annotation
+    assert.deepEqual((await getFile()).annotation, first)
+    assert.deepEqual(await cachedPaths(), ['copy.ts', 'main.ts'])
+    await post('/api/switch-repo', { path: other })
+    assert.equal((await getFile()).cached, false)
+    const second = (await analyze()).result.annotation
+    await post('/api/switch-repo', { path: root })
+    assert.deepEqual((await analyze()).result.annotation, first)
+    assert.deepEqual((await getFile('copy.ts')).annotation, copy)
+    assert.equal(calls.length, 3)
+    const models = ['org/model:v1', 'org_model_v1']
+    for (const provider of models) {
+      assert.deepEqual(await cachedPaths(provider), [])
+      assert.equal((await analyze({ path: 'main.ts', provider })).result.cached, false)
+    }
+    for (const provider of models) {
+      assert.equal((await getFile('main.ts', provider)).annotation.provider, provider)
+      assert.deepEqual(await cachedPaths(provider), ['main.ts'])
+    }
+    writePromptConfig({ ...DEFAULT_PROMPTS, overview: 'alternate' })
+    assert.deepEqual(await cachedPaths(), [])
+    assert.equal((await analyze()).result.cached, false)
+    writePromptConfig({ ...DEFAULT_PROMPTS, ask: 'ask only' })
+    assert.deepEqual((await getFile()).annotation, first)
+    assert.deepEqual(await post('/api/cache/clear', { rootDir: root }), { removed: 5 })
+    assert.deepEqual(await cachedPaths(), [])
+    await post('/api/switch-repo', { path: other })
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    assert.deepEqual((await getFile()).annotation, second)
+    assert.equal(calls.length, 6)
+  } else if (scenario === 'legacy') {
+    const publicResult = (await analyze()).result.annotation
+    const hash = hashContent(source)
+    const legacy = path.join(cacheDir, hash + '-test-a2.json')
+    const index = path.join(cacheDir, '_index.json')
+    const current = fs.readdirSync(cacheDir).find(name => name.startsWith('_file-'))
+    const original = JSON.parse(fs.readFileSync(path.join(cacheDir, current), 'utf8'))
+    original.contextStats = {}
+    original.segments[0].tint = '#fff'
+    fs.unlinkSync(path.join(cacheDir, current))
+    assert.deepEqual(await cachedPaths(), [])
+    fs.writeFileSync(index, JSON.stringify({ [root + '::test-a2']: { 'main.ts': hash } }))
+    for (const override of [{ sourceRoot: undefined }, { sourcePath: 'copy.ts' }, { sourceRoot: root + '2' },
+      { provider: 'another' }, { segments: [null] }, { dependencyFiles: {} }, { unresolvedImports: {} }]) {
+      fs.writeFileSync(legacy, JSON.stringify({ ...original, ...override }))
+      assert.deepEqual(await cachedPaths(), [])
+      assert.equal((await getFile()).cached, false)
+    }
+    fs.writeFileSync(legacy, JSON.stringify(original))
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    fs.writeFileSync(index, '{')
+    assert.deepEqual((await getFile()).annotation, publicResult)
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    fs.writeFileSync(legacy, JSON.stringify({ ...original, unresolvedImports: ['./optional.js'] }))
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    fs.writeFileSync(path.join(root, 'optional.ts'), 'export const value = 1')
+    assert.deepEqual(await cachedPaths(), [])
+    assert.equal((await getFile()).cached, false)
+    fs.writeFileSync(legacy, '{')
+    assert.deepEqual(await cachedPaths(), [])
+    assert.equal((await getFile()).cached, false)
+    assert.equal(calls.length, 1)
+  } else if (scenario === 'segmentation') {
+    const file = 'entry.ts'
+    const code = "import { emit } from './bus'; emit(7)"
+    fs.writeFileSync(path.join(root, file), code)
+    const opened = await getFile(file)
+    assert.equal(opened.parseStatus, 'parsed')
+    assert.equal(opened.skeleton.totalCount, 1)
+    assert.equal(opened.skeleton.segments[0].pending, true)
+    assert.equal(calls.length, 0)
+    const body = { path: file, mode: 'section', targetStartLine: 1 }
+    const first = await analyze(body)
+    assert.equal(first.status, 200)
+    assert.ok(calls.some(c => c.ids && c.body.messages[1].content.includes(code)))
+    assert.deepEqual((await getFile(file)).annotation, first.result.annotation)
+    const count = calls.length
+    assert.equal((await analyze(body)).result.cached, true)
+    assert.equal(calls.length, count)
+    const artifact = fs.readdirSync(cacheDir).find(name => name.startsWith('_file-'))
+    fs.writeFileSync(path.join(cacheDir, artifact), JSON.stringify({
+      ...JSON.parse(fs.readFileSync(path.join(cacheDir, artifact), 'utf8')), totalCount: 0, completedCount: 0,
+    }))
+    const reopened = await getFile(file)
+    assert.equal(reopened.cached, false)
+    assert.deepEqual(reopened.skeleton, opened.skeleton)
+    assert.equal((await analyze(body)).result.cached, false)
+    assert.ok(calls.length > count)
+    for (const [pathName, content, status] of [
+      ['query.sql', 'UPDATE records SET active = 1;', 'parsed'],
+      ['other.unknown', 'some text', 'fallback'],
+      ['unfinished.ts', 'function go( {', 'partial'],
+    ]) {
+      fs.writeFileSync(path.join(root, pathName), content)
+      const result = await getFile(pathName)
+      assert.equal(result.parseStatus, status)
+      assert.equal(result.skeleton.totalCount, 1)
+    }
+  } else if (scenario === 'resolution') {
+    const write = (name, text) => fs.writeFileSync(path.join(root, name), text)
+    fs.mkdirSync(path.join(root, 'nested'))
+    write('main.ts', "import { item } from './nested/port.js'\nexport function read() { return item() }")
+    write('nested/port.ts', "export { item } from './impl.js'")
+    const body = { path: 'main.ts', mode: 'full' }
+    assert.equal((await analyze(body)).result.cached, false)
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    assert.equal((await analyze(body)).result.cached, true)
+    write('nested/impl.ts', 'export function item() { return 123 }')
+    assert.deepEqual(await cachedPaths(), [])
+    assert.equal((await getFile()).cached, false)
+    assert.equal((await analyze(body)).result.cached, false)
+    assert.match(calls.filter(c => c.ids).at(-1).body.messages[1].content, /return 123/)
+    write('nested/impl.js', 'export function item() { return 345 }')
+    assert.deepEqual(await cachedPaths(), [])
+    assert.equal((await analyze(body)).result.cached, false)
+    assert.match(calls.filter(c => c.ids).at(-1).body.messages[1].content, /return 345/)
+    assert.equal((await analyze(body)).result.cached, true)
   } else if (scenario === 'resume') {
     const controller = new AbortController()
     const job = await prepareFileAnalysis({ rootDir: root, defaultModel: 'test', body: { path: 'main.ts', mode: 'full' }, signal: controller.signal })
     await assert.rejects(job.run(event => { if (event.type === 'batch') controller.abort() }), { name: 'AbortError' })
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
     const saved = (await getFile()).annotation
     assert.ok(saved.completedCount > 0 && saved.completedCount < 14)
     const completedIds = new Set(calls.flatMap(call => call.ids || []))
     const before = calls.length
-    const resumed = await analyze(true, { path: 'main.ts', mode: 'full' })
+    const resumed = await analyze({ path: 'main.ts', mode: 'full' })
     assert.equal(resumed.result.annotation.complete, true)
     assert.equal(resumed.result.annotation.completedCount, 14)
     assert.ok(calls.slice(before).flatMap(call => call.ids || []).every(id => !completedIds.has(id)))
     const after = calls.length
-    assert.deepEqual((await analyze(false, { path: 'main.ts', mode: 'full' })).result.annotation, resumed.result.annotation)
+    assert.deepEqual((await analyze({ path: 'main.ts', mode: 'full' })).result.annotation, resumed.result.annotation)
     assert.equal(calls.length, after)
   } else if (scenario === 'snapshot') {
     const other = path.join(process.env.HOME, 'other')
@@ -137,14 +273,17 @@ try {
     writePromptConfig({ ...prompts, overview: 'CHANGED_PROMPT' })
     fs.writeFileSync(path.join(root, 'main.ts'), 'export function changed() { return "CHANGED_SOURCE" }')
     const result = await prepared.run()
-    assert.equal(result.annotation.sourceRoot, root)
+    assert.ok(!('sourceRoot' in result.annotation))
     assert.match(calls[0].body.messages[0].content, /PREPARED_PROMPT/)
     assert.doesNotMatch(calls[0].body.messages[0].content, /CHANGED_PROMPT/)
     assert.match(calls[0].body.messages[1].content, /work0/)
     assert.doesNotMatch(calls[0].body.messages[1].content, /OTHER_REPOSITORY|CHANGED_SOURCE/)
-    const otherResult = await analyze(false)
+    const otherResult = await analyze()
     assert.equal(otherResult.result.cached, false)
-    assert.equal(otherResult.result.annotation.sourceRoot, other)
+    assert.ok(!('sourceRoot' in otherResult.result.annotation))
+    const roots = fs.readdirSync(cacheDir).filter(name => name.startsWith('_file-'))
+      .map(name => JSON.parse(fs.readFileSync(path.join(cacheDir, name), 'utf8')).sourceRoot)
+    assert.deepEqual(roots.sort(), [root, other].sort())
   } else throw new Error('Unknown test scenario')
 } finally {
   server.closeAllConnections()

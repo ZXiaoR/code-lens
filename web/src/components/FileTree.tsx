@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { getFileVisual, type FileIconKind } from '../lib/fileIcons'
 import type { TreeNode } from '../types'
+import { SymbolResults, type Open } from './FactControls'
 
 interface FileTreeProps {
   tree: TreeNode[]
+  repoHash?: string
   activePath: string | null
   cachedPaths: Set<string>
   analyzingPaths: Set<string>
   expandedDirs: Set<string>
   onToggleDir: (dirPath: string) => void
   onCollapseAll: () => void
-  onSelectFile: (relPath: string) => void
+  onSelectFile: Open
 }
 
 interface FilteredNode extends TreeNode {
@@ -113,7 +115,7 @@ function TreeBranch({
         if (n.type === 'dir') {
           const isOpen = Boolean(n._forceOpen) || expandedDirs.has(n.path)
           return (
-            <div key={n.path} className="tree-branch">
+            <div key={n.path}>
               <button
                 type="button"
                 className={`tree-dir-btn ${isOpen ? 'is-open' : ''}`}
@@ -211,6 +213,7 @@ function TreeBranch({
 
 export function FileTree({
   tree,
+  repoHash,
   activePath,
   cachedPaths,
   analyzingPaths,
@@ -219,26 +222,29 @@ export function FileTree({
   onCollapseAll,
   onSelectFile,
 }: FileTreeProps) {
-  const [query, setQuery] = useState('')
+  const [search, setSearch] = useState('')
+  const query = search.trim()
   const treeRef = useRef<HTMLDivElement>(null)
-
-  const filtered = useMemo(() => filterTree(tree, query.trim()), [tree, query])
+  const filtered = useMemo(() => filterTree(tree, query), [tree, query])
+  const searching = !!query
+  const searchLabel = repoHash ? '搜索文件、函数、类或类型' : '搜索文件'
 
   useEffect(() => {
     const activeEl = treeRef.current?.querySelector('.tree-file-btn.active')
     if (activeEl) activeEl.scrollIntoView({ block: 'nearest' })
-  }, [activePath])
+  }, [activePath, searching])
 
   return (
     <aside className="sidebar">
       <div className="search-box">
         <input
-          type="text"
-          placeholder="搜索文件..."
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          type="search"
+          aria-label={searchLabel}
+          placeholder={searchLabel}
+          value={search}
+          onChange={e => setSearch(e.target.value)}
         />
-        <button
+        {!query && <button
           type="button"
           className="tree-collapse-btn"
           disabled={expandedDirs.size === 0}
@@ -250,18 +256,24 @@ export function FileTree({
             <path d="M5 3.5L8 6.5L11 3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             <path d="M5 12.5L8 9.5L11 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
-        </button>
+        </button>}
       </div>
       <div ref={treeRef} className="tree">
-        <TreeBranch
-          nodes={filtered}
-          activePath={activePath}
-          cachedPaths={cachedPaths}
-          analyzingPaths={analyzingPaths}
-          expandedDirs={expandedDirs}
-          onToggleDir={onToggleDir}
-          onSelectFile={onSelectFile}
-        />
+        {filtered.length > 0 && <div className="tree-files">
+          {query && <h3>文件</h3>}
+          <TreeBranch
+            nodes={filtered}
+            activePath={activePath}
+            cachedPaths={cachedPaths}
+            analyzingPaths={analyzingPaths}
+            expandedDirs={expandedDirs}
+            onToggleDir={onToggleDir}
+            onSelectFile={onSelectFile}
+          />
+        </div>}
+        {repoHash && searching && <SymbolResults key={JSON.stringify([repoHash, query])}
+          hash={repoHash} query={query} hasFiles={filtered.length > 0} open={onSelectFile} />}
+        {query && !repoHash && !filtered.length && <p role="status">没有匹配的文件</p>}
       </div>
     </aside>
   )

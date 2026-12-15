@@ -27,6 +27,11 @@ hljs.registerLanguage('bash', bash)
 hljs.registerLanguage('sql', sql)
 hljs.registerLanguage('markdown', markdown)
 
+// Additional grammars share one async chunk, loaded when a file needs it.
+export function needsHighlighter(language: string) {
+  return !hljs.getLanguage(language)
+}
+
 const EXT_TO_LANG: Record<string, string> = {
   ts: 'typescript',
   tsx: 'typescript',
@@ -44,7 +49,15 @@ const EXT_TO_LANG: Record<string, string> = {
   yaml: 'yaml',
   yml: 'yaml',
   css: 'css',
-  scss: 'css',
+  scss: 'scss',
+  htm: 'xml', vue: 'xml', svelte: 'xml',
+  pyi: 'python', pyw: 'python', jsonc: 'json',
+  c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp', hxx: 'cpp',
+  cs: 'csharp', kt: 'kotlin', kts: 'kotlin', swift: 'swift',
+  php: 'php', rb: 'ruby', dart: 'dart', lua: 'lua',
+  scala: 'scala', sc: 'scala', ml: 'ocaml', mli: 'ocaml',
+  ex: 'elixir', exs: 'elixir', toml: 'ini', dockerfile: 'dockerfile',
+  mdx: 'markdown', markdown: 'markdown',
   html: 'xml',
   xml: 'xml',
   svg: 'xml',
@@ -57,8 +70,9 @@ const EXT_TO_LANG: Record<string, string> = {
 
 export function detectLanguage(filePath: string): string | null {
   const name = filePath.split('/').pop() || ''
+  if (/^(dockerfile|containerfile)(\..+)?$/i.test(name)) return 'dockerfile'
   const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
-  return EXT_TO_LANG[ext] || null
+  return Object.hasOwn(EXT_TO_LANG, ext) ? EXT_TO_LANG[ext] : null
 }
 
 function escapeHtml(s: string): string {
@@ -80,7 +94,7 @@ export function highlightCodeLine(raw: string, language: string | null): string 
   }
 
   let html: string
-  if (language) {
+  if (language && hljs.getLanguage(language)) {
     try {
       html = hljs.highlight(raw, { language, ignoreIllegals: true }).value
     } catch {

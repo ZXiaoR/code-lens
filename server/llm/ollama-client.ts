@@ -24,13 +24,12 @@ interface ChatOptions {
   temperature?: number
   format?: object | 'json'
   signal?: AbortSignal
-  formatHttpError?: (status: number, message: string, model: string) => string
 }
 
 // Keep AbortError intact even if cancellation happens while consuming the body.
 // Transport/HTTP failures are never retried as malformed model output.
 export async function requestOllamaChat({ baseUrl, model, prompt, userContent, numCtx, numPredict,
-  temperature = 0.15, format, signal, formatHttpError = formatOllamaHttpError }: ChatOptions) {
+  temperature = 0.15, format, signal }: ChatOptions) {
   signal?.throwIfAborted()
   try {
     const res = await fetch(`${baseUrl}/api/chat`, {
@@ -40,7 +39,7 @@ export async function requestOllamaChat({ baseUrl, model, prompt, userContent, n
         messages: [{ role: 'system', content: prompt }, { role: 'user', content: userContent }],
         options: { temperature, num_ctx: numCtx, num_predict: numPredict } }),
     })
-    if (!res.ok) throw new OllamaRequestError(formatHttpError(res.status, await res.text(), model))
+    if (!res.ok) throw new OllamaRequestError(formatOllamaHttpError(res.status, await res.text(), model))
     let data
     try { data = await res.json() }
     catch (error) {
@@ -48,7 +47,7 @@ export async function requestOllamaChat({ baseUrl, model, prompt, userContent, n
       throw error
     }
     signal?.throwIfAborted()
-    if (data?.error) throw new OllamaRequestError(formatHttpError(500, String(data.error), model))
+    if (data?.error) throw new OllamaRequestError(formatOllamaHttpError(500, String(data.error), model))
     if (typeof data?.message?.content !== 'string') throw new OllamaRequestError('Ollama 响应缺少 message.content')
     return data
   } catch (error) {
@@ -57,7 +56,7 @@ export async function requestOllamaChat({ baseUrl, model, prompt, userContent, n
     throw new OllamaRequestError(`无法连接本地 Ollama (${baseUrl})，请先确认 ollama serve 正在运行`)
   }
 }
-export class OllamaRequestError extends Error {}
+class OllamaRequestError extends Error {}
 
 export async function inspectOllamaStatus(preferredModel = 'qwen3:14b'): Promise<{ status: OllamaStatus; models: string[]; selectedModel: string }> {
   try {
@@ -77,9 +76,4 @@ export async function inspectOllamaStatus(preferredModel = 'qwen3:14b'): Promise
   } catch {
     return { status: 'offline', models: [], selectedModel: preferredModel }
   }
-}
-
-export async function listOllamaModels(fallbackModel) {
-  const info = await inspectOllamaStatus(fallbackModel)
-  return info.models
 }

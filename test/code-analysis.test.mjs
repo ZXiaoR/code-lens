@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { analyzeSourceAstSync, detectGrammarForPath, warmAstForPath, computeIndentFoldRanges } from '../server/code/ast.ts'
-import { applySemanticSections, buildFileSkeleton, chunkSourceIntoBlocks, createDelimiterScanner,
+import { buildFileSkeleton, chunkSourceIntoBlocks, createDelimiterScanner,
   extractAtomicUnits, formatNumberedBlock, isAnnotationAlignedToAtoms } from '../server/code/chunker.ts'
 import { sourceCases } from './fixtures/source-cases.mjs'
 
@@ -23,11 +23,9 @@ test('source facts, atom coverage, sections and reader skeletons stay consistent
     const factsBefore = JSON.stringify(ast)
     const atoms = extractAtomicUnits(lines, path)
     const blocks = chunkSourceIntoBlocks(lines, path)
-    const merged = applySemanticSections(lines, atoms, [{ from: 1, to: atoms.length }])
     assert.equal(ast.hasAst, !path.endsWith('.unknown'), path)
     assertCoverage(atoms, lines, path)
     assertCoverage(blocks, lines, path)
-    assertCoverage(merged, lines, path)
     assert.equal(JSON.stringify(ast), factsBefore, 'Chunking must not mutate cached AST facts: ' + path)
     ast.foldRanges.forEach(([start, end]) => assert.ok(start >= 1 && end > start && end <= lines.length, path))
     for (const block of blocks) {
@@ -36,9 +34,9 @@ test('source facts, atom coverage, sections and reader skeletons stay consistent
     }
     const skeleton = buildFileSkeleton(content, path)
     assert.equal(skeleton.totalCount, skeleton.segments.filter(segment => segment.pending).length, path)
-    assert.equal(isAnnotationAlignedToAtoms(skeleton.segments, lines, path), true, path)
+    assert.equal(isAnnotationAlignedToAtoms(skeleton.segments, lines, path, skeleton.totalCount), true, path)
     const invalid = structuredClone(skeleton.segments); invalid[0].startLine++
-    assert.equal(isAnnotationAlignedToAtoms(invalid, lines, path), false, path)
+    assert.equal(isAnnotationAlignedToAtoms(invalid, lines, path, skeleton.totalCount), false, path)
   }
 })
 
@@ -101,4 +99,53 @@ test('delimiter scanners keep multiline, template and regex state local to each 
   assert.deepEqual(second('}'), { braceDelta: -1, parenDelta: 0, startedInMultiline: false })
   assert.deepEqual(first('}`'), { braceDelta: 0, parenDelta: 0, startedInMultiline: true })
   assert.deepEqual(second('const ok = /[{}()]/.test(text)'), { braceDelta: 0, parenDelta: 0, startedInMultiline: false })
+})
+
+test('Bash and Ruby heredocs retain syntax trees, folds and function blocks', async () => {
+  const { extractFileSymbols } = await import('../web/src/lib/symbolJump.ts')
+  const shellScript = [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    '',
+    'print_usage() {',
+    '  cat <<EOF',
+    'Usage: run.sh [build|check]',
+    'EOF',
+    '}',
+    '',
+    'run_task() {',
+    '  case "${1:-}" in',
+    '    build) echo "building" ;;',
+    '    *) print_usage ;;',
+    '  esac',
+    '}',
+    '',
+    'run_task "$@"',
+  ].join('\n')
+  const rubyHeredoc = [
+    'BANNER = <<~TEXT',
+    '  hello',
+    'TEXT',
+    'def greet(name)',
+    '  puts "#{BANNER}: #{name}"',
+    'end',
+  ].join('\n')
+
+  for (const [relPath, content] of [['scripts/deploy.sh', shellScript], ['scripts/tool.rb', rubyHeredoc]]) {
+    await warmAstForPath(relPath)
+    const lines = content.split('\n')
+    const ast = analyzeSourceAstSync(content, relPath)
+    assert.equal(ast.hasAst, true, relPath)
+    assert.ok(ast.foldRanges.length > 0, relPath)
+    const blocks = chunkSourceIntoBlocks(lines, relPath)
+    assertCoverage(blocks, lines, relPath)
+    const skeleton = buildFileSkeleton(content, relPath)
+    assert.equal(isAnnotationAlignedToAtoms(skeleton.segments, lines, relPath, skeleton.totalCount), true, relPath)
+  }
+
+  const shellBlocks = chunkSourceIntoBlocks(shellScript.split('\n'), 'scripts/deploy.sh')
+  assert.ok(shellBlocks.some(b => b.symbol === 'print_usage'))
+  assert.ok(shellBlocks.some(b => b.symbol === 'run_task'))
+  const symbols = extractFileSymbols(shellScript, [])
+  assert.deepEqual(symbols.outline.map(s => s.name), ['print_usage', 'run_task'])
 })

@@ -11,14 +11,14 @@ import { validBlocks } from '../server/analysis/schema.ts'
 
 async function prepare(content, relPath = 'fixture.ts', rootDir) {
   const blocks = chunkSourceIntoBlocks(content.split('\n'), relPath)
-  return prepareAnalysisContext({ content, relPath, rootDir, blocks })
+  return { ...await prepareAnalysisContext({ content, relPath, rootDir, blocks }), blocks }
 }
 
 test('small files include the entire implementation and explicit target ID ranges', async () => {
   const content = 'export function answer(x: number) {\n return x * 2\n}\n'
   const bundle = await prepare(content)
   const payload = buildSourceContext(bundle, bundle.blocks, '精读')
-  assert.equal(payload.mode, 'full-file')
+  assert.match(payload.userContent, /全文件完整源码/)
   assert.match(payload.userContent, /L2\|  return x \* 2/)
   assert.match(payload.userContent, /id=1 对应 L1-L4/)
   assert.equal(payload.numCtx, 16384)
@@ -29,11 +29,11 @@ test('large files select complete referenced implementations instead of head pre
   const bundle = await prepare(content)
   const block = bundle.blocks.find((b) => b.memberSymbols.includes('target'))
   const payload = buildSourceContext(bundle, [block], '精读')
-  assert.equal(payload.mode, 'dependencies')
+  assert.doesNotMatch(payload.userContent, /全文件完整源码/)
   assert.match(payload.userContent, /return doubled \+ 7/)
   assert.match(payload.userContent, /直接引用的定义/)
   assert.doesNotMatch(payload.userContent, /noise noise/)
-  assert.ok(payload.estimatedInputTokens + 4096 + 1024 <= payload.numCtx)
+  assert.ok(estimateTokens(payload.userContent) + estimateTokens('精读') + 256 + 4096 + 1024 <= payload.numCtx)
 })
 
 test('parameter shadows, string literals, and unrelated class members are not dependencies', async () => {
@@ -86,8 +86,8 @@ test('optional dependencies never displace required source; omissions are disclo
   const payload = buildSourceContext(bundle, [block], '精读')
   assert.match(payload.userContent, /return helper\(\)/)
   assert.match(payload.userContent, /上下文边界/)
-  assert.equal(payload.omitted.length, 2)
-  assert.ok(payload.estimatedInputTokens + 4096 + 1024 < payload.numCtx)
+  assert.match(payload.userContent, /2 项依赖未展开/)
+  assert.ok(estimateTokens(payload.userContent) + estimateTokens('精读') + 256 + 4096 + 1024 < payload.numCtx)
 })
 
 test('namespace imports use the property definition and respect a shadowing parameter', async () => {
@@ -132,7 +132,10 @@ ${'  console.log(x)\n'.repeat(350)}}
   const payloads = planAnalysisBatches(bundle, bundle.blocks, '精读')
   assert.equal(payloads.length, 2)
   assert.equal(payloads[0].batch.length, 3)
-  assert.equal(payloads[1].batch.length, 1)
+  const phases = payloads[1].batch
+  assert.ok(phases.length > 1)
+  assert.ok(phases.every(block => block.parentGroup?.symbol === 'longFunction'))
+  assert.equal(phases.map(block => block.code).join('\n').match(/console\.log\(x\)/g).length, 350)
 })
 
 test('hierarchical evidence packing preserves all source records within budget', () => {
@@ -180,4 +183,69 @@ test('model cannot attach dependency-file lines or duplicate IDs to target block
   item.keyLines[0].line = 'L10-20'
   assert.equal(validBlocks({ blocks: [item] }, batch), true)
   assert.equal(validBlocks({ blocks: [item, item] }, batch), false)
+})
+
+test('only explicit runtime exports reach the model, including renamed, forwarded and default values', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-export-'))
+  try {
+    fs.writeFileSync(path.join(root, 'leaf.ts'), 'export function item() { return 888 }')
+    for (const local of ['run', 'computeTotal']) {
+      const inspect = async (lib, caller = 'return ' + local + '()', clause = '{ item as ' + local + ' }') => {
+        fs.writeFileSync(path.join(root, 'port.ts'), lib)
+        const bundle = await prepare("import " + clause + " from './port.js'\nexport function outer() {\n  " + caller + "\n}", 'caller.ts', root)
+        const target = bundle.blocks.at(-1)
+        return buildSourceContext(bundle, [target], '精读').userContent
+      }
+      for (const lib of [
+        'function item() { return 111 }',
+        "// export { item } from './leaf'",
+        "const text = \"export { item } from './leaf'\"",
+        "export type { item } from './leaf'",
+        "export * from './leaf'",
+        "export { item } from './port'",
+        'export function item() { return 111 }\nitem = replacement',
+      ]) {
+        assert.doesNotMatch(await inspect(lib), /已解析绑定|return 111|return 888/)
+      }
+      const exported = 'export function item() { return 111 }'
+      assert.doesNotMatch(await inspect(exported, undefined, 'type { item as ' + local + ' }'), /已解析绑定/)
+      assert.doesNotMatch(await inspect(exported, 'const ' + local + ' = () => 42\n  function nested() { return ' + local + '() }\n  return nested()'), /已解析绑定/)
+      assert.doesNotMatch(await inspect(exported, 'try {} catch (' + local + ') { ' + local + '() }'), /已解析绑定/)
+      assert.match(await inspect("export { item } from './leaf'"), /return 888/)
+      assert.match(await inspect('export default function actual() { return 567 }', undefined, local), /return 567/)
+      const alias = await inspect('function item() { return 111 }\nconst real = () => 222\nexport { real as item }')
+      assert.match(alias, /real = \(\) => 222/)
+      assert.doesNotMatch(alias, /return 111/)
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('reference hints exclude same-spelled comments, strings and parameters', () => {
+  for (const id of ['run', 'parse结果']) {
+    const lines = [
+      'function ' + id + '() {}', '// ' + id + '()', 'const message = "' + id + '"',
+      'function inner(' + id + ') { return ' + id + '() }', 'function outer() { return ' + id + '() }',
+    ]
+    assert.deepEqual(chunkSourceIntoBlocks(lines, 'entry.ts')[0].refs, ['L5'])
+    assert.deepEqual(chunkSourceIntoBlocks(lines.slice(0, 4), 'entry.ts')[0].refs, [])
+  }
+})
+
+test('configured aliases require path evidence and file dependencies cannot cross linked directories', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-boundary-'))
+  const root = path.join(home, 'source')
+  try {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'src', 'values.ts'), 'export const factor = 666')
+    const inspect = async spec => {
+      const content = "import { factor } from '" + spec + "'\nfunction apply(x) { return x * factor }"
+      const bundle = await prepare(content, 'entry.ts', root)
+      return buildSourceContext(bundle, [bundle.blocks.at(-1)], '精读').userContent
+    }
+    assert.doesNotMatch(await inspect('@/values'), /666/)
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }))
+    assert.match(await inspect('@/values'), /666/)
+    fs.symlinkSync(home, path.join(root, 'link'), 'junction')
+    assert.doesNotMatch(await inspect('./link/source/src/values'), /666/)
+  } finally { fs.rmSync(home, { recursive: true, force: true }) }
 })

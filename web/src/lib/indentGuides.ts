@@ -1,4 +1,4 @@
-export interface FileIndentGuides {
+interface FileIndentGuides {
   unit: number
   levels: number[]
 }
@@ -14,7 +14,7 @@ function countLeadingColumns(line: string, tabSize: number): number {
   return cols
 }
 
-export function detectIndentUnit(lines: string[]): number {
+function detectIndentUnit(lines: string[]): number {
   let mod2Only = 0
   let mod4 = 0
   for (const line of lines) {

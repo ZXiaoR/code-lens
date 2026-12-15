@@ -1,24 +1,59 @@
 import crypto from 'node:crypto'
 import { posix as path } from 'node:path'
-import type { ReferenceKind, RepoModuleEdge } from '../../../shared/api.js'
-import type { RepoIndex } from '../repo-index.js'
-import { extractImports, type GoEntry, type ImportSite } from './extract.js'
+import type { FileOutlineSymbol } from '../../../shared/api.js'
+import { MAX_SOURCE_BYTES, type RepoIndex } from '../repo-index.js'
+import { extractImports, type ImportSite } from './extract.js'
 import { javascriptResolver } from './javascript.js'
 import { goResolver, pythonResolver, rustResolver } from './packages.js'
-import { indexedFile, readIndexed, register } from './paths.js'
+import { indexedFile, readIndexed, register, type Target } from './paths.js'
 
 const supported = new Set(['javascript', 'typescript', 'vue', 'svelte', 'python', 'go', 'rust', 'java', 'kotlin'])
-const maxBytes = 160 * 1024
 
-export interface FileReference {
-  from: string
-  to: string
-  target: 'file' | 'package'
-  evidence: { kind: ReferenceKind; line: number; spec: string; symbols?: string[]; constructed?: boolean }[]
-}
+// Resolve imports for traversal without retaining an edge list or unmatched sites.
+export function scanReferences(index: RepoIndex, entries: Iterable<string>,
+  onImport?: (from: string, site: ImportSite, result: Target | undefined) => void) {
+  const fingerprint = crypto.createHash('sha256').update('references-v2').update(index.fingerprint)
+  const jvmNames = new Map<string, string | null>()
+  const pending = new Map<string, ImportSite[]>()
+  const scan = { scanned: 0, tests: index.testCount, unsupported: 0, oversized: 0, unreadable: 0 }
 
-/** Full direct graph stays on the server. An edge is not a function call or a transitive dependency. */
-export function buildReferenceGraph(index: RepoIndex, entries: string[] = []) {
+  const outlines = new Map<string, FileOutlineSymbol[]>()
+  const sources = new Set<string>()
+  function scanFile(from: string) {
+    const file = index.files.get(from)
+    if (!file?.language || sources.has(from) || from.endsWith('_test.go')) return
+    sources.add(from)
+    if (file.test) scan.tests--
+    if (!supported.has(file.language)) { scan.unsupported++; return }
+    if (file.size !== null && file.size > MAX_SOURCE_BYTES) { scan.oversized++; return }
+    const content = readIndexed(index, from)
+    if (content === undefined) { scan.unreadable++; return }
+    fingerprint.update(JSON.stringify([from, content]))
+    // All non-test sources are already indexed. Only follow imports when
+    // they can bring in skipped sources or a caller needs the import sites.
+    const declarations = scan.tests || onImport ? new Set<string>() : undefined
+    let imports: ImportSite[]
+    try {
+      const symbols: FileOutlineSymbol[] = []
+      imports = extractImports(from, content, symbols, declarations)
+      if (symbols.length) outlines.set(from, symbols)
+    } catch {
+      scan.unreadable++
+      return
+    }
+    if (declarations) for (const name of declarations) register(jvmNames, name, from)
+    if (imports.length) pending.set(from, imports)
+    scan.scanned++
+  }
+
+  // Index declarations before resolving JVM imports. Newly reached test-directory
+  // sources append to pending during traversal and are parsed at most once.
+  for (const from of index.sources) scanFile(from)
+  for (const entry of entries) scanFile(entry)
+
+  const finish = () => ({ sources, scan, outlines, fingerprint: fingerprint.digest('hex') })
+  if (!pending.size || (!scan.tests && !onImport)) return finish()
+
   const javascript = javascriptResolver(index)
   const python = pythonResolver(index)
   const goPackages = new Map<string, string[]>()
@@ -29,49 +64,7 @@ export function buildReferenceGraph(index: RepoIndex, entries: string[] = []) {
     goPackages.get(dir)!.push(file)
   }
   const go = goResolver(index, new Set(goPackages.keys()))
-  const goMains = new Map<string, GoEntry>()
   const rust = rustResolver(index)
-  const fingerprint = crypto.createHash('sha256').update('references-v1').update(index.fingerprint)
-  const edges: FileReference[] = []
-  const sourceHashes = new Map<string, string>()
-  const generated = new Set<string>()
-  const jvmNames = new Map<string, string | null>()
-  const pending = new Map<string, ImportSite[]>()
-  const stats = { fileEdges: 0, packageEdges: 0, unmatched: 0 }
-  const scan = { scanned: 0, tests: index.directories.get('.')!.testCount, unsupported: 0, oversized: 0, unreadable: 0 }
-
-  const sources = new Set<string>()
-  function scanFile(from: string) {
-    const file = index.files.get(from)
-    if (!file?.language || sources.has(from) || from.endsWith('_test.go')) return
-    sources.add(from)
-    if (file.test) scan.tests--
-    if (!supported.has(file.language)) { scan.unsupported++; return }
-    if (file.size !== null && file.size > maxBytes) { scan.oversized++; return }
-    const content = readIndexed(index, from)
-    if (content === undefined) { scan.unreadable++; return }
-    if (/\.d\.[cm]?ts$/i.test(from) && /(?:@generated|generated by|auto-generated|do not edit)/i.test(content.slice(0, 1024))) {
-      generated.add(from)
-    }
-    fingerprint.update(JSON.stringify([from, content]))
-    sourceHashes.set(from, crypto.createHash('sha256').update(content).digest('hex'))
-    const declarations = new Set<string>()
-    let imports: ImportSite[]
-    try {
-      imports = extractImports(from, content, declarations, goMains)
-    } catch {
-      scan.unreadable++
-      return
-    }
-    for (const name of declarations) register(jvmNames, name, from)
-    if (imports.length) pending.set(from, imports)
-    scan.scanned++
-  }
-
-  // Index declarations before resolving JVM imports. Newly reached test-directory
-  // sources append to pending during traversal and are parsed at most once.
-  for (const from of index.sources) scanFile(from)
-  for (const entry of entries) scanFile(entry)
 
   function jvm(spec: string) {
     if (spec.endsWith('.*')) return
@@ -86,85 +79,21 @@ export function buildReferenceGraph(index: RepoIndex, entries: string[] = []) {
 
   for (const [from, imports] of pending) {
     const file = index.files.get(from)!
-    const targets = new Map<string, FileReference>()
     for (const site of imports) {
       const result = file.language === 'go' ? go(site.spec)
         : file.language === 'python' ? python(from, site)
         : file.language === 'rust' ? rust(from, site)
         : file.language === 'java' || file.language === 'kotlin' ? jvm(site.spec)
         : javascript(from, site)
-      if (!result) { stats.unmatched++; continue }
-      if (from === result.path) continue
+      if (from === result?.path) continue
+      onImport?.(from, site, result)
+      if (!result) continue
       if (result.target === 'file') scanFile(result.path)
       else if (file.language === 'go') {
         for (const member of goPackages.get(result.path) || []) scanFile(member)
         goPackages.delete(result.path)
       }
-      let edge = targets.get(result.path)
-      if (!edge) {
-        edge = { from, to: result.path, target: result.target, evidence: [] }
-        targets.set(result.path, edge)
-        if (result.target === 'file') stats.fileEdges++
-        else stats.packageEdges++
-      }
-      edge.evidence.push({ kind: site.kind, line: site.line, spec: site.spec, ...(site.symbols && { symbols: site.symbols }), ...(site.constructed && { constructed: true }) })
     }
-    for (const edge of targets.values()) edges.push(edge)
   }
-  return { edges, sources, goMains, generated, stats, scan, sourceHashes, fingerprint: fingerprint.digest('hex') }
-}
-
-// Auxiliary files can still be the only evidence. Demote them without dropping edges.
-export function auxiliaryFile(file: string) {
-  return /(?:^|\/)(?:scripts?|fixtures?|benchmarks?|examples?|__mocks__|testing|migrations?|generated|codegen)\/|(?:^|\/)(?:generate[-_.]|mock[-_.])|\.(?:generated|gen|d)\./i.test(file)
-}
-
-function exampleScore(file: string, kind: ReferenceKind, symbols: string[], fanOut: number) {
-  const value = kind === 'type_import' ? -30 : kind === 're_export' ? -16 : kind === 'module' ? -4 : 0
-  const auxiliary = auxiliaryFile(file) ? -24 : /(?:^|\/)(?:adapters?|extensions?|compat|plugins?)\//i.test(file) ? -4 : 0
-  const entry = /(?:^|\/)(?:main|app|sdk|server|runtime|bootstrap)\.[^.]+$/i.test(file) ? 4 : 0
-  return value + auxiliary + entry + Math.min(4, Math.log2(1 + fanOut))
-    + Math.min(3, symbols.length) - file.split('/').length * 0.4
-}
-
-export function projectReferences(
-  edges: FileReference[],
-  moduleOf: (file: string, directory?: boolean) => string,
-) {
-  type Example = RepoModuleEdge['examples'][number]
-  const details = new Map<Example, { score: number; symbols: string[] }>()
-  const pairs = new Map<string, RepoModuleEdge>()
-  const inbound = new Map<string, number>()
-  const outbound = new Map<string, number>()
-  for (const edge of edges) {
-    outbound.set(edge.from, (outbound.get(edge.from) || 0) + 1)
-    if (edge.target === 'file') inbound.set(edge.to, (inbound.get(edge.to) || 0) + 1)
-  }
-  for (const edge of edges) {
-    const from = moduleOf(edge.from)
-    const to = moduleOf(edge.to, edge.target === 'package')
-    if (from === to || from === '(root)' || to === '(root)') continue
-    const key = from + '\0' + to
-    let pair = pairs.get(key)
-    if (!pair) {
-      pair = { from, to, count: 0, kinds: [], examples: [] }
-      pairs.set(key, pair)
-    }
-    pair.count++
-    for (const { kind } of edge.evidence) {
-      if (!pair.kinds.includes(kind)) pair.kinds.push(kind)
-    }
-    const best = edge.evidence.map(site => ({
-      site, score: (site.constructed ? 4 : 0) + exampleScore(edge.from, site.kind, site.symbols || [], outbound.get(edge.from) || 0),
-    })).sort((a, b) => b.score - a.score)[0]
-    const { line, kind, symbols = [] } = best.site
-    const example = { from: edge.from, line, kind, to: edge.to, target: edge.target }
-    details.set(example, { score: best.score, symbols })
-    pair.examples.push(example)
-    pair.examples.sort((a, b) => details.get(b)!.score - details.get(a)!.score || a.from.localeCompare(b.from))
-    if (pair.examples.length > 3) details.delete(pair.examples.pop()!)
-  }
-  const moduleEdges = [...pairs.values()].sort((a, b) => b.count - a.count)
-  const referenceContext = moduleEdges.map(edge => edge.examples.map(example => details.get(example)!.symbols))
-  return { inbound, outbound, moduleEdges, referenceContext }
+  return finish()
 }

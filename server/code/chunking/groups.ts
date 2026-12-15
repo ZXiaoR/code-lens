@@ -1,46 +1,24 @@
 import type { AtomicUnit, SourceBlock } from '../types.js'
 import type { ParentGroup } from '../../../shared/api.js'
+import { MAX_CHARS } from '../ast/partition.js'
 import { extractSymbolName } from './atom-metadata.js'
 
-function findInFileReferences(lines, symbol, startLine, endLine) {
-  if (!symbol || symbol.length < 3) return []
-  const re = new RegExp(`\\b${symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)
-  const refs: string[] = []
-  for (let i = 0; i < lines.length; i++) {
-    const ln = i + 1
-    if (ln >= startLine && ln <= endLine) continue
-    if (re.test(lines[i])) {
-      refs.push(`L${ln}`)
-      if (refs.length >= 6) break
-    }
-  }
-  return refs
-}
-
-function canAtomsCoalesceDeterministically(groupAtoms, nextAtom) {
+function canAtomsCoalesceDeterministically(groupAtoms: AtomicUnit[], nextAtom: AtomicUnit) {
   const first = groupAtoms[0]
+  if (first.localNote !== nextAtom.localNote) return false
   if (first.kind === 'import' || nextAtom.kind === 'import') return false
   if ((first.scope?.id ?? null) !== (nextAtom.scope?.id ?? null)) return false
 
   const groupSpan = groupAtoms[groupAtoms.length - 1].endLine - first.startLine + 1
   const nextSpan = nextAtom.endLine - nextAtom.startLine + 1
 
-  // Inside a class, coalesce consecutive thin getters/setters/one-liner wrappers up to ~95 lines
-  if (
-    first.scope?.kind === 'class' &&
-    groupAtoms.every((a) => a.isThin) &&
-    nextAtom.isThin &&
-    groupSpan + nextSpan <= 95
-  ) {
-    return true
-  }
-
   // Merge adjacent minor declarations (types/constants)
   if (
     groupAtoms.every((a) => a.kind === 'minor' && a.isThin) &&
     nextAtom.kind === 'minor' &&
     nextAtom.isThin &&
-    groupSpan + nextSpan <= 48
+    groupSpan + nextSpan <= 48 &&
+    groupAtoms.reduce((sum, atom) => sum + atom.chars + 1, nextAtom.chars) <= MAX_CHARS
   ) {
     return true
   }
@@ -85,7 +63,7 @@ export function materializeBlocksFromAtomGroups(lines: string[], atomGroups: Ato
     }
 
     const code = lines.slice(startLine - 1, endLine).join('\n')
-    const symbols = Array.from(new Set(grp.map((a) => a.symbol).filter((symbol): symbol is string => Boolean(symbol))))
+    const symbols = Array.from(new Set(grp.flatMap((a) => a.symbols ?? [a.symbol]).filter((symbol): symbol is string => Boolean(symbol))))
     const symbol =
       kind === 'import'
         ? null
@@ -94,10 +72,10 @@ export function materializeBlocksFromAtomGroups(lines: string[], atomGroups: Ato
           : symbols.length > 1
             ? `${symbols[0]} 等 ${symbols.length} 项`
             : extractSymbolName(code)
-    const primarySym = symbols[0] || null
     const refStart = parentGroup ? parentGroup.startLine : startLine
     const refEnd = parentGroup ? parentGroup.endLine : endLine
-    const refs = primarySym ? findInFileReferences(lines, primarySym, refStart, refEnd) : []
+    const refs = [...new Set(grp.flatMap(a => a.referenceLines ?? []))]
+      .filter(line => line < refStart || line > refEnd).sort((a, b) => a - b).slice(0, 6).map(line => 'L' + line)
 
     return {
       id: idx + 1,
@@ -106,6 +84,8 @@ export function materializeBlocksFromAtomGroups(lines: string[], atomGroups: Ato
       kind,
       symbol,
       memberSymbols: symbols,
+      exportKind: grp.some(a => a.exportKind === 'default') ? 'default' : grp.find(a => a.exportKind)?.exportKind,
+      localNote: grp.every(a => a.localNote === first.localNote) ? first.localNote : undefined,
       parentGroup,
       refs,
       code,
@@ -113,10 +93,8 @@ export function materializeBlocksFromAtomGroups(lines: string[], atomGroups: Ato
   })
 }
 
-/**
- * Deterministic baseline grouping over `extractAtomicUnits(lines)` (0ms, no LLM needed):
- * keeps every heavy function/method 1-to-1 while automatically coalescing runs of thin getters/setters/wrappers/constants.
- */
+// Preserve named functions, methods and sections. Only adjacent small
+// statements sharing the same scope and local-note eligibility may merge.
 export function groupAtomsDeterministically(atoms: AtomicUnit[]): AtomicUnit[][] {
   if (atoms.length === 0) return []
   const groups = [[atoms[0]]]
@@ -130,80 +108,4 @@ export function groupAtomsDeterministically(atoms: AtomicUnit[]): AtomicUnit[][]
     }
   }
   return groups
-}
-
-/**
- * Validates and applies Pass-1 LLM semantic sections `[{ from, to }]` onto `atoms`, enforcing hard invariants:
- * 1. `import` unit is never merged with code units.
- * 2. Never merges across class/function `scope.id` boundaries.
- * 3. Never merges two heavy core functions/methods (`isHeavyCore`) together into one giant blob.
- * 4. Caps merged multi-atom chapter height at `MAX_MERGED_LINES` (110 lines).
- * 5. Any uncovered atoms fall back seamlessly to `canAtomsCoalesceDeterministically`.
- */
-export function applySemanticSections(lines: string[], atoms: AtomicUnit[], rawSections: any): SourceBlock[] {
-  if (!atoms || atoms.length === 0) return []
-  if (!Array.isArray(rawSections) || rawSections.length === 0) {
-    return materializeBlocksFromAtomGroups(lines, groupAtomsDeterministically(atoms))
-  }
-
-  const MAX_MERGED_LINES = 110
-  // Build map from `unitId` -> requested target end `unitId`
-  const requestedEndByStart = new Map()
-  for (const item of rawSections) {
-    const from = Number(item?.from ?? item?.startUnit ?? (Array.isArray(item) ? item[0] : 0))
-    const to = Number(item?.to ?? item?.endUnit ?? (Array.isArray(item) ? item[1] : from))
-    if (Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && from <= atoms.length) {
-      const clampedTo = Math.min(atoms.length, to)
-      const prev = requestedEndByStart.get(from)
-      if (!prev || clampedTo > prev) {
-        requestedEndByStart.set(from, clampedTo)
-      }
-    }
-  }
-
-  const groups: AtomicUnit[][] = []
-  let idx = 0
-  while (idx < atoms.length) {
-    const startAtom = atoms[idx]
-    // Core heavy functions/methods always stand alone as a dedicated 1-to-1 card
-    if (startAtom.kind === 'import' || startAtom.isHeavyCore) {
-      groups.push([startAtom])
-      idx++
-      continue
-    }
-
-    const reqEndId = requestedEndByStart.get(startAtom.unitId)
-    if (reqEndId && reqEndId > startAtom.unitId) {
-      const grp = [startAtom]
-      let j = idx + 1
-      while (j < atoms.length && atoms[j].unitId <= reqEndId) {
-        const cand = atoms[j]
-        if (cand.kind === 'import') break
-        // Fence 1: never cross class/function scope boundary
-        if ((cand.scope?.id ?? null) !== (startAtom.scope?.id ?? null)) break
-        // Fence 2: never swallow a heavy core function/method into a multi-unit merged group
-        if (cand.isHeavyCore) break
-        // Fence 3: cap multi-atom merged chapter span
-        const span = cand.endLine - startAtom.startLine + 1
-        const allThin = grp.every((a) => a.isThin) && cand.isThin
-        if (span > (allThin ? 125 : MAX_MERGED_LINES)) break
-
-        grp.push(cand)
-        j++
-      }
-      groups.push(grp)
-      idx = j
-      continue
-    }
-
-    // Fallback for uncovered atom: coalesce with previous group only if both are thin in same scope
-    if (groups.length > 0 && canAtomsCoalesceDeterministically(groups[groups.length - 1], startAtom)) {
-      groups[groups.length - 1].push(startAtom)
-    } else {
-      groups.push([startAtom])
-    }
-    idx++
-  }
-
-  return materializeBlocksFromAtomGroups(lines, groups)
 }

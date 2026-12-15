@@ -42,7 +42,7 @@ export function useReaderQuestions(file: FileResponse | null, provider: string, 
       if (res.usage?.total) onAddTokens(res.usage.total)
       setQaBySeg((prev) => ({
         ...prev,
-        [segKey]: [...(prev[segKey] || []), { question: q, answer: res.answer, elapsedMs: res.elapsedMs }],
+        [segKey]: [...(prev[segKey] || []), { question: q, answer: res.answer }],
       }))
     } catch (err) {
       if (controller.signal.aborted) return

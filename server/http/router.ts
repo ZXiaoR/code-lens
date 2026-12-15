@@ -1,30 +1,22 @@
 import type { ApiResponseMap, AnalyzeStreamEvent, ApiError } from '../../shared/api.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { FileAnalysisError, prepareFileAnalysis, readAlignedCache, readAnalysisSource } from '../analysis/file-service.js'
+import { FileAnalysisError, listCachedPaths, prepareFileAnalysis, readAnalysisSource, readFileCheckpoint } from '../analysis/file-service.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { analyzeSourceAstSync, warmAstForPath } from '../code/ast.js'
 import { buildFileSkeleton } from '../code/chunker.js'
-import { generateRepoAtlas, restoreRepoAtlas } from '../analysis/repo-guide.js'
-import { generateModuleGuide, moduleGuidePrompt, restoreModuleGuide } from '../analysis/module-guide.js'
 import { createRepoSnapshots } from '../analysis/repo-snapshot.js'
-import { readModuleCache, writeModuleCache } from '../storage/module-cache.js'
-import { readAtlasCache, writeAtlasCache } from '../storage/atlas-cache.js'
 import {
   appendUsageLog,
   clearProjectCache,
-  hashContent,
-  listCachedPaths,
   readRecentRepos,
   readUsageSummary,
-  recordCachedPath,
   recordRecentRepo,
 } from '../storage/cache.js'
 import {
   DEFAULT_PROMPTS,
   PROMPT_PRESETS,
-  getAnalysisPromptTag,
   isCustomPromptConfig,
   readPromptConfig,
   writePromptConfig,
@@ -54,6 +46,18 @@ function sendJson<T = unknown>(res: ServerResponse, status: number, obj: T) {
   if (res.destroyed || res.writableEnded) return
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
   res.end(JSON.stringify(obj))
+}
+
+function streamEvents(res: ServerResponse) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  })
+  return (payload: AnalyzeStreamEvent) => {
+    if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  }
 }
 
 function readBody(req: IncomingMessage): Promise<Record<string, any>> {
@@ -110,7 +114,10 @@ function serveStatic(res, webDistDir, pathname) {
     return
   }
   const ext = path.extname(filePath).toLowerCase()
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' })
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    ...(ext === '.html' ? { 'Cache-Control': 'no-cache' } : {}),
+  })
   fs.createReadStream(filePath).pipe(res)
 }
 
@@ -141,12 +148,9 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         if ([...cacheWriters.values()].includes(rootDir)) {
           return sendJson<ApiError>(res, 409, { error: '当前项目正在生成内容，请稍后再清理缓存' })
         }
-        const removed = clearProjectCache(rootDir, () => snapshots.load(rootDir).snapshot.info.repoHash)
+        const removed = clearProjectCache(rootDir, () => snapshots.load(rootDir).snapshot.info.home.repoHash)
         snapshots.clear()
         return sendJson<ApiResponseMap['/api/cache/clear']>(res, 200, { removed })
-      }
-      if (req.method === 'POST' && ['/api/atlas', '/api/module-guide', '/api/analyze', '/api/analyze-stream'].includes(url.pathname)) {
-        cacheWriters.set(req, rootDir)
       }
       if (req.method === 'GET' && url.pathname === '/api/meta') {
         const ollama = await inspectOllamaStatus(defaultModel)
@@ -203,78 +207,29 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         })
       }
 
-      if (req.method === 'POST' && url.pathname === '/api/module-guide') {
-        const repoRoot = rootDir
-        const body = await readBody(req)
-        const { provider, path: modulePath, repoHash } = body
-        if (typeof provider !== 'string' || !provider.trim() || typeof modulePath !== 'string' || typeof repoHash !== 'string') {
-          return sendJson<ApiError>(res, 400, { error: '缺少项目指纹、模块路径或模型' })
+      if (req.method === 'GET' && url.pathname === '/api/facts') {
+        const section = url.searchParams.get('section')
+        const page = Number(url.searchParams.get('page') || 0)
+        if (section !== 'symbols' || url.searchParams.has('pair')
+          || !Number.isSafeInteger(page) || page < 0) {
+          return sendJson<ApiError>(res, 400, { error: '无效的查询类型或页码' })
         }
-        if (repoRoot !== rootDir) return sendJson<ApiError>(res, 409, { error: '当前项目已切换，请刷新后重试' })
-        const { snapshot } = snapshots.load(repoRoot)
-        const { info } = snapshot
-        if (info.repoHash !== repoHash) {
+        const snapshot = snapshots.search(rootDir)
+        if (url.searchParams.get('repoHash') !== snapshot.info.home.repoHash) {
           return sendJson<ApiError>(res, 409, { error: '项目已变化，请刷新首页后重试' })
         }
-        const mod = info.coreModules?.find(m => m.path === modulePath)
-        if (!mod) return sendJson<ApiError>(res, 404, { error: '未找到对应的源码模块' })
-        const plan = snapshot.modulePlan(mod)
-        const saved = body.force === true ? null : readModuleCache(repoRoot, provider, modulePath)
-        const cached = saved && restoreModuleGuide(plan, saved)
-        if (cached) return sendJson<ApiResponseMap['/api/module-guide']>(res, 200, { guide: cached, cached: true })
-        const guide = await generateModuleGuide(plan, provider, signal)
-        signal.throwIfAborted()
-        if (!snapshots.isCurrent(snapshot)) {
-          return sendJson<ApiError>(res, 409, { error: '生成期间项目已变化，模块导览未保存，请刷新后重试' })
-        }
-        writeModuleCache(repoRoot, plan.fingerprint, guide)
-        appendUsageLog({ ts: guide.generatedAt, repo: path.basename(repoRoot), path: '(模块导览) ' + modulePath,
-          provider, elapsedMs: guide.elapsedMs, usage: guide.usage, prompt: moduleGuidePrompt })
-        return sendJson<ApiResponseMap['/api/module-guide']>(res, 200, { guide, cached: false })
+        return sendJson<ApiResponseMap['/api/facts']>(res, 200,
+          snapshot.info.factPage(url.searchParams.get('q') || '', page))
       }
 
-      if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/atlas') {
+      if (req.method === 'GET' && url.pathname === '/api/atlas') {
         const repoRoot = rootDir
-        const body = req.method === 'POST' ? await readBody(req) : null
-        const provider = body ? String(body.provider || defaultModel) : url.searchParams.get('provider') || defaultModel
-        if (repoRoot !== rootDir) return sendJson<ApiError>(res, 409, { error: '当前项目已切换，请刷新后重试' })
+        const provider = url.searchParams.get('provider') || defaultModel
         const { snapshot, tree } = snapshots.load(repoRoot)
-        const { info } = snapshot
-        const { allFileSet: _omit, readmeExcerpt: _omit2, sourceContext: _omit3, referenceContext: _omit4,
-          moduleContext: _omit5, ...staticData } = info
-        const moduleGuides = (info.coreModules || []).flatMap(mod => {
-          const saved = readModuleCache(repoRoot, provider, mod.path)
-          const guide = saved && restoreModuleGuide(snapshot.modulePlan(mod), saved)
-          return guide ? [guide] : []
-        })
-        const cached = body?.force ? null : restoreRepoAtlas(info, readAtlasCache(info.repoHash, provider))
-        if (!body || cached) {
-          const fileTree = req.method === 'GET' && url.searchParams.get('includeTree') === '1'
-            ? { tree, cachedPaths: listCachedPaths(repoRoot, provider + getAnalysisPromptTag(readPromptConfig())) }
-            : undefined
-          return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: staticData, fileTree, atlas: cached, moduleGuides, cached: Boolean(cached) })
-        }
-        if (!info.coreModules?.length) {
-          return sendJson<ApiError>(res, 422, { error: '未识别到可解释的源码模块，请先从文件树查看项目内容。' })
-        }
-
-        console.log(`[code-lens] Generating Repo Atlas via Ollama (${provider})...`)
-        const atlas = await generateRepoAtlas({ staticInfo: info, model: provider, signal })
-        signal.throwIfAborted()
-        if (!snapshots.isCurrent(snapshot)) {
-          return sendJson<ApiError>(res, 409, { error: '生成期间仓库内容发生变化，导览未保存。请重新生成。' })
-        }
-        if (!atlas.partial) writeAtlasCache(info.repoHash, provider, atlas, repoRoot)
-        appendUsageLog({
-          ts: atlas.generatedAt,
-          repo: path.basename(repoRoot),
-          path: '(全局架构导览)',
-          provider,
-          elapsedMs: atlas.elapsedMs,
-          usage: atlas.usage,
-          prompt: atlas.prompt,
-        })
-        return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: staticData, atlas, moduleGuides, cached: false })
+        const fileTree = url.searchParams.get('includeTree') === '1'
+          ? { tree, cachedPaths: listCachedPaths(repoRoot, provider, tree) }
+          : undefined
+        return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: snapshot.info.home, fileTree })
       }
 
       if (req.method === 'GET' && url.pathname === '/api/prompts') {
@@ -300,10 +255,10 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
 
       if (req.method === 'GET' && url.pathname === '/api/tree') {
         const provider = url.searchParams.get('provider') || defaultModel
-        const cacheProvider = provider + getAnalysisPromptTag(readPromptConfig())
+        const tree = scanTree(rootDir)
         return sendJson<ApiResponseMap['/api/tree']>(res, 200, {
-          tree: scanTree(rootDir),
-          cachedPaths: listCachedPaths(rootDir, cacheProvider),
+          tree,
+          cachedPaths: listCachedPaths(rootDir, provider, tree),
         })
       }
 
@@ -332,42 +287,29 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const content = readAnalysisSource(repoRoot, relPath)
         await warmAstForPath(relPath)
         const astInfo = analyzeSourceAstSync(content, relPath)
-        const fileHash = hashContent(content)
-        const cacheProvider = provider + getAnalysisPromptTag(readPromptConfig())
-        const cached = readAlignedCache(fileHash, cacheProvider, content, relPath, repoRoot)
-        if (cached) recordCachedPath(repoRoot, relPath, cacheProvider, fileHash)
+        const cached = readFileCheckpoint(repoRoot, relPath, provider, content)
         const isMd = /\.(md|mdx|markdown)$/i.test(relPath)
         const skeleton = !cached && !isMd ? buildFileSkeleton(content, relPath) : undefined
         return sendJson<ApiResponseMap['/api/file']>(res, 200, {
           path: relPath,
           content,
           totalLines: content.split('\n').length,
-          hash: fileHash,
           cached: Boolean(cached),
           annotation: cached,
           skeleton,
+          embeddedLanguages: astInfo.embeddedLanguages,
+          parseStatus: !astInfo.hasAst ? 'fallback' : astInfo.hasErrors ? 'partial' : 'parsed',
           foldRanges: astInfo.foldRanges,
           outline: astInfo.outline,
         })
       }
 
-      if (req.method === 'POST' && (url.pathname === '/api/analyze' || url.pathname === '/api/analyze-stream')) {
+      if (req.method === 'POST' && url.pathname === '/api/analyze-stream') {
+        cacheWriters.set(req, rootDir)
         const repoRoot = rootDir
         const body = await readBody(req)
         const analysis = await prepareFileAnalysis({ rootDir: repoRoot, defaultModel, body, signal })
-        if (url.pathname === '/api/analyze') {
-          return sendJson<ApiResponseMap['/api/analyze']>(res, 200, await analysis.run())
-        }
-
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        })
-        const sendEvent = (payload: AnalyzeStreamEvent) => {
-          if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(payload)}\n\n`)
-        }
+        const sendEvent = streamEvents(res)
         try {
           const result = await analysis.run(sendEvent)
           sendEvent({ type: 'done', ...result })

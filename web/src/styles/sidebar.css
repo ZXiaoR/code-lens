@@ -33,6 +33,45 @@
 }
 .search-box input:focus { border-color: var(--brand); background: #ffffff; }
 
+.tree h3 {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.tree:has(.facts-results) {
+  display: flex;
+  flex-direction: column;
+}
+.tree:has(.facts-results) .tree-files {
+  max-height: 45%;
+  flex-shrink: 0;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border);
+}
+.tree .facts-results { overflow-y: auto; }
+.tree [role="status"] { margin: 8px; font-size: 12px; color: var(--ink-2); }
+.tree-symbol {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  width: 100%;
+  text-align: left;
+  gap: 4px;
+  padding: 8px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.tree-symbol:hover { background: var(--brand-bg); }
+.tree-symbol code { color: var(--brand); font-size: 13px; font-weight: 600; }
+.tree-symbol span, .tree-symbol small { font-size: 12px; color: var(--ink-2); }
+.tree-symbol small { grid-column: 1 / -1; font-family: var(--font-mono); }
+.tree .facts-pager button { color: var(--ink-2); background: white; cursor: pointer; }
+
 .tree-collapse-btn {
   width: 32px;
   height: 32px;

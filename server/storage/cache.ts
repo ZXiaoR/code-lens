@@ -10,81 +10,109 @@ const INDEX_PATH = path.join(CACHE_DIR, '_index.json')
 const USAGE_LOG_PATH = path.join(CACHE_DIR, '_usage.jsonl')
 const REPOS_PATH = path.join(CACHE_DIR, '_repos.json')
 
-export function hashContent(content) {
-  return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16)
+function digest(content: string) {
+  return crypto.createHash('sha256').update(content).digest('hex')
 }
 
-function sanitizeProvider(provider) {
-  return String(provider || 'default').replace(/[^a-zA-Z0-9._-]/g, '_')
+export function hashContent(content: string) {
+  return digest(content).slice(0, 16)
 }
 
-function cachePath(fileHash, provider) {
-  return path.join(CACHE_DIR, `${fileHash}-${sanitizeProvider(provider)}.json`)
+export interface FileCacheKey {
+  rootDir: string
+  relPath: string
+  fileHash: string
+  variant: string
 }
 
-function legacyCachePath(fileHash, provider) {
-  if (String(provider).includes('/') || String(provider).includes('\\')) return null
-  return path.join(CACHE_DIR, `${fileHash}-${provider}.json`)
+function cachePath({ rootDir, relPath, fileHash, variant }: FileCacheKey) {
+  const id = digest(JSON.stringify([relPath, fileHash, variant]))
+  return path.join(CACHE_DIR, `_file-${digest(rootDir)}-${id}.json`)
 }
 
-function readIndex() {
+// Older names were shared by every path with the same content. Only use them
+// when the saved annotation confirms its origin.
+function legacyNames(hash: string, variant: string) {
+  const safe = variant.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const names = [`${hash}-${safe}.json`]
+  if (safe !== variant && !/[\/\\]/.test(variant)) names.push(`${hash}-${variant}.json`)
+  return names
+}
+
+type CacheIndex = Record<string, Record<string, string>>
+
+function readIndex(): CacheIndex {
   try {
-    if (!fs.existsSync(INDEX_PATH)) return {}
-    return JSON.parse(fs.readFileSync(INDEX_PATH, 'utf-8')) || {}
+    const index = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf8'))
+    return index && typeof index === 'object' && !Array.isArray(index) ? index : {}
   } catch {
     return {}
   }
 }
 
-function writeIndex(idx) {
+function writeJson(target: string, data: unknown) {
   fs.mkdirSync(CACHE_DIR, { recursive: true })
-  fs.writeFileSync(INDEX_PATH, JSON.stringify(idx, null, 2), 'utf-8')
-}
-
-export function readCache(fileHash: string, provider: string): FileAnnotation | null {
-  try {
-    const primary = cachePath(fileHash, provider)
-    if (fs.existsSync(primary)) {
-      return JSON.parse(fs.readFileSync(primary, 'utf-8'))
-    }
-    const legacy = legacyCachePath(fileHash, provider)
-    if (legacy && legacy !== primary && fs.existsSync(legacy)) {
-      return JSON.parse(fs.readFileSync(legacy, 'utf-8'))
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
-export function writeCache(fileHash, provider, data, meta: { rootDir: string; relPath: string } | null = null) {
-  fs.mkdirSync(CACHE_DIR, { recursive: true })
-  const target = cachePath(fileHash, provider)
   const temporary = `${target}.${crypto.randomUUID()}.tmp`
   try {
-    fs.writeFileSync(temporary, JSON.stringify(data, null, 2), 'utf-8')
+    fs.writeFileSync(temporary, JSON.stringify(data, null, 2), 'utf8')
     fs.renameSync(temporary, target)
   } finally {
     if (fs.existsSync(temporary)) fs.unlinkSync(temporary)
   }
-  if (meta?.rootDir && meta?.relPath) {
-    recordCachedPath(meta.rootDir, meta.relPath, provider, fileHash)
+}
+
+export interface DependencyResolution { from: string; spec: string; target: string | null }
+export interface DependencyFile { path: string; hash: string }
+
+export interface FileCheckpoint extends FileAnnotation {
+  dependencyFiles: DependencyFile[]
+  dependencyResolutions?: DependencyResolution[]
+  unresolvedImports: string[]
+  analysisVersion: number
+  sourceRoot?: string
+  sourcePath: string
+  analyzedAt: string
+  prompt: string
+}
+
+export function readCache(key: FileCacheKey): FileCheckpoint | null {
+  const files = [cachePath(key), ...legacyNames(key.fileHash, key.variant).map(name => path.join(CACHE_DIR, name))]
+  for (const file of files) {
+    try {
+      if (!fs.existsSync(file)) continue
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (data?.sourceRoot === key.rootDir && data.sourcePath === key.relPath) return data
+    } catch { /* Unreadable checkpoints are cache misses. */ }
   }
+  return null
 }
 
-export function recordCachedPath(rootDir, relPath, provider, fileHash) {
-  const idx = readIndex()
-  const key = `${rootDir}::${provider}`
-  if (!idx[key] || typeof idx[key] !== 'object') idx[key] = {}
-  idx[key][relPath] = fileHash
-  writeIndex(idx)
+export function writeCache(key: FileCacheKey, data: FileCheckpoint) {
+  writeJson(cachePath(key), { ...data, sourceRoot: key.rootDir, sourcePath: key.relPath })
+  recordCachedPath(key)
 }
 
-export function listCachedPaths(rootDir, provider) {
-  const idx = readIndex()
-  const map = idx[`${rootDir}::${provider}`]
-  if (!map || typeof map !== 'object') return []
-  return Object.keys(map)
+export function recordCachedPath({ rootDir, relPath, variant, fileHash }: FileCacheKey) {
+  const index = readIndex()
+  const key = JSON.stringify([rootDir, variant])
+  const paths = index[key]
+  if (paths?.[relPath] === fileHash) return
+  index[key] = { ...(paths && typeof paths === 'object' && !Array.isArray(paths) ? paths : {}), [relPath]: fileHash }
+  writeJson(INDEX_PATH, index)
+}
+
+// The index is a hint only. A previous version of the source may have been
+// restored, and other files used to produce the checkpoint may have changed.
+export function indexedPaths(rootDir: string, variant: string) {
+  const index = readIndex()
+  const paths = new Set<string>()
+  for (const key of [JSON.stringify([rootDir, variant]), `${rootDir}::${variant}`]) {
+    const map = index[key]
+    if (map && typeof map === 'object' && !Array.isArray(map)) {
+      for (const file of Object.keys(map)) paths.add(file)
+    }
+  }
+  return paths
 }
 
 /** Remove only results attributable to this repository, across providers and prompt versions. */
@@ -96,25 +124,37 @@ export function clearProjectCache(rootDir: string, getRepoHash: () => string): n
   const indexed = new Set<string>()
   const shared = new Set<string>()
   for (const [key, paths] of Object.entries(index)) {
+    if (key.startsWith('[')) {
+      try {
+        const scope = JSON.parse(key)
+        if (Array.isArray(scope) && scope[0] === rootDir) keys.push(key)
+      } catch { /* Preserve unrecognized keys. */ }
+      continue
+    }
     const separator = key.lastIndexOf('::')
     if (separator < 0 || !paths || typeof paths !== 'object') continue
     const owned = key.slice(0, separator) === rootDir
     if (owned) keys.push(key)
-    const provider = key.slice(separator + 2)
+    const variant = key.slice(separator + 2)
     const names = owned ? indexed : shared
     for (const hash of Object.values(paths)) {
       if (typeof hash === 'string' && /^[a-f0-9]{16}$/.test(hash)) {
-        names.add(path.basename(cachePath(hash, provider)))
-        const legacy = legacyCachePath(hash, provider)
-        if (legacy) names.add(path.basename(legacy))
+        for (const name of legacyNames(hash, variant)) names.add(name)
       }
     }
   }
 
   let removed = 0
   let repoHash: string | undefined
+  const filePrefix = `_file-${digest(rootDir)}-`
   for (const entry of fs.readdirSync(CACHE_DIR, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^(?:_module-[a-f0-9]{64}|(?:_atlas-[a-f0-9]{14}|[a-f0-9]{16})-.+)\.json$/.test(entry.name)) continue
+    if (!entry.isFile()) continue
+    if (entry.name.startsWith(filePrefix) && /^[a-f0-9]{64}\.json$/.test(entry.name.slice(filePrefix.length))) {
+      fs.unlinkSync(path.join(CACHE_DIR, entry.name))
+      removed++
+      continue
+    }
+    if (!/^(?:_(?:module|reading)-[a-f0-9]{64}|(?:_atlas-[a-f0-9]{14}|[a-f0-9]{16})-.+)\.json$/.test(entry.name)) continue
     const file = path.join(CACHE_DIR, entry.name)
     let owner: unknown
     try {
@@ -134,9 +174,7 @@ export function clearProjectCache(rootDir: string, getRepoHash: () => string): n
   }
   if (keys.length) {
     for (const key of keys) delete index[key]
-    const temporary = INDEX_PATH + '.' + crypto.randomUUID() + '.tmp'
-    fs.writeFileSync(temporary, JSON.stringify(index, null, 2), 'utf8')
-    fs.renameSync(temporary, INDEX_PATH)
+    writeJson(INDEX_PATH, index)
   }
 
   return removed

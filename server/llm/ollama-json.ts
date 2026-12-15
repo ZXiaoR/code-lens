@@ -1,9 +1,9 @@
 import { DEFAULT_CONTEXT_BUDGET, ContextBudgetError, estimateTokens } from './budget.js'
 
-import { ModelOutputError, requestOllamaChat, formatOllamaHttpError } from './ollama-client.js'
+import { ModelOutputError, requestOllamaChat } from './ollama-client.js'
 export { ModelOutputError } from './ollama-client.js'
 
-export interface OllamaJsonOptions {
+interface OllamaJsonOptions {
   baseUrl: string
   model: string
   prompt: string
@@ -18,7 +18,6 @@ export interface OllamaJsonOptions {
   onUsage?: (input: number, cached: number, output: number, promptLength: number, userLength: number, rawLength: number) => void
   schema?: object
   maxOutputTokens?: number
-  formatHttpError?: (status: number, message: string, model: string) => string
 }
 
 function extractJson(raw) {
@@ -37,7 +36,6 @@ export async function requestOllamaJson({
   baseUrl, model, prompt, userContent, numPredict = 1536, fixedNumCtx,
   signal, stage = '文件分析', validate = () => true, describeInvalid, recover, onUsage, schema,
   maxOutputTokens = DEFAULT_CONTEXT_BUDGET.maxOutputTokens,
-  formatHttpError = formatOllamaHttpError,
 }: OllamaJsonOptions) {
   let lastError
   let lastInvalidReason = ''
@@ -65,7 +63,6 @@ export async function requestOllamaJson({
       numPredict: budget,
       temperature: attempt > 0 ? 0.25 : 0.15,
       format: schema || 'json',
-      formatHttpError,
     })
     signal?.throwIfAborted()
     const raw = typeof data?.message?.content === 'string' ? data.message.content : ''
@@ -78,26 +75,19 @@ export async function requestOllamaJson({
         lastInvalidReason = `上次输出达到 ${budget} tokens 上限被截断，请精简文字`
         throw new Error(`输出达到 ${budget} tokens 上限，被截断`)
       }
-      let parsed = extractJson(raw)
+      const parsed = extractJson(raw)
       if (!validate(parsed)) {
         const detail = describeInvalid?.(parsed) || ''
         if (attempt === 1 && recover) {
           const recovered = recover(parsed)
           if (recovered !== null && recovered !== undefined) {
-            return {
-              parsed: recovered,
-              inputTokens: Number(data.prompt_eval_count || 0),
-              outputTokens: Number(data.eval_count || 0),
-              doneReason: data.done_reason || 'unknown',
-              numCtx,
-            }
+            return { parsed: recovered }
           }
         }
         lastInvalidReason = detail
-        throw new Error(detail ? `JSON 字段结构或区块编号不完整（${detail}）` : 'JSON 字段结构或区块编号不完整')
+        throw new Error(detail || 'JSON 字段结构或区块编号不完整')
       }
-      return { parsed, inputTokens: Number(data.prompt_eval_count || 0), outputTokens: Number(data.eval_count || 0),
-        doneReason: data.done_reason || 'unknown', numCtx }
+      return { parsed }
     } catch (err) {
       lastError = new ModelOutputError(`${stage}失败：${err.message}（模型 ${model}，结束原因 ${data.done_reason || '未知'}）`)
       // Do not log source or the complete model response.

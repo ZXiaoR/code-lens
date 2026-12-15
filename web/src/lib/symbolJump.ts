@@ -1,4 +1,4 @@
-export interface ImportedSymbolRef {
+interface ImportedSymbolRef {
   spec: string
   exportedName: string
 }
@@ -9,7 +9,7 @@ export interface OutlineSymbol {
   kind: 'fn' | 'class' | 'type'
 }
 
-export interface FileSymbolIndex {
+interface FileSymbolIndex {
   localDefs: Map<string, number>
   outline: OutlineSymbol[]
   importedDefs: Map<string, ImportedSymbolRef>
@@ -20,7 +20,7 @@ export interface FileSymbolIndex {
 }
 
 const CONTROL_WORDS = new Set([
-  'if', 'for', 'while', 'switch', 'catch', 'else', 'try', 'do', 'return',
+  'if', 'for', 'while', 'switch', 'case', 'catch', 'else', 'try', 'do', 'return',
   'throw', 'new', 'delete', 'typeof', 'void', 'yield', 'await', 'import', 'export',
 ])
 
@@ -58,6 +58,8 @@ const OUTLINE_PATTERNS: Array<{ re: RegExp; kind: OutlineSymbol['kind'] }> = [
   { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\b/, kind: 'fn' },
   { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+([A-Za-z_]\w*)\b/, kind: 'class' },
   { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:trait|type)\s+([A-Za-z_]\w*)\b/, kind: 'type' },
+  // POSIX / Bash shell functions (`name() {`)
+  { re: /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/, kind: 'fn' },
 ]
 
 const LOCAL_DECL_PATTERNS = [
@@ -69,6 +71,7 @@ const LOCAL_DECL_PATTERNS = [
   /^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b/,
   /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/,
   /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z_]\w*)\b/,
+  /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/,
 ]
 
 function isLocalSpec(spec: string): boolean {

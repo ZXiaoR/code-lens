@@ -49,7 +49,13 @@ function fixture() {
   fs.mkdirSync(path.join(app, 'web', 'src'), { recursive: true })
   fs.mkdirSync(path.join(app, 'web', 'dist'))
   for (const name of ['package.json', 'vite.config.ts']) fs.copyFileSync(path.join(checkout, 'web', name), path.join(app, 'web', name))
-  fs.symlinkSync(path.join(checkout, 'web', 'node_modules'), path.join(app, 'web', 'node_modules'), 'junction')
+  // Vite replaces node_modules/.vite/deps during optimization. Sharing the
+  // directory invalidates lazy chunks in a running development checkout.
+  const modules = path.join(app, 'web', 'node_modules')
+  fs.mkdirSync(modules)
+  for (const name of ['.bin', 'vite', '@vitejs', 'react', 'react-dom']) {
+    fs.symlinkSync(path.join(checkout, 'web', 'node_modules', name), path.join(modules, name), 'junction')
+  }
   fs.writeFileSync(path.join(app, 'web', 'index.html'), '<div id="root">DEV_HTML</div><script type="module" src="/src/main.js"></script>')
   fs.writeFileSync(path.join(app, 'web', 'src', 'main.js'), "if (import.meta.hot) import.meta.hot.accept();\ndocument.querySelector('#root').textContent = 'DEV_MARKER_ONE'\n")
   fs.writeFileSync(path.join(app, 'web', 'dist', 'index.html'), 'PRODUCTION_DIST_MARKER')
@@ -121,6 +127,9 @@ test('development runs TypeScript without dist, sends HMR, restarts API, cancels
     assert.match(html, /DEV_HTML/); assert.match(html, /@vite\/client/)
     assert.doesNotMatch(html, /PRODUCTION_DIST_MARKER/)
     await fetch(web + '/src/main.js')
+    const cache = path.join(f.app, 'web', 'node_modules', '.vite', 'deps')
+    await until(() => fs.existsSync(path.join(cache, '_metadata.json')), 'Vite did not populate the fixture cache')
+    assert.ok(fs.realpathSync(cache).startsWith(f.home + path.sep), 'Vite cache must stay inside the fixture')
     const client = await fetch(web + '/@vite/client').then((res) => res.text())
     const token = client.match(/const wsToken = "([^"]+)"/)?.[1]
     assert.ok(token, 'Vite HMR token missing')

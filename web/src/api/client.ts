@@ -1,17 +1,14 @@
 import type {
   ApiError,
-  AtlasResponse,
+  HomeAtlasResponse,
   BrowseDirsResponse,
   ClearCacheRequest,
   ClearCacheResponse,
   AnalysisMode,
   AnalyzeStreamEvent,
   AnalyzeFileRequest,
-  AnalyzeFileResponse,
   AskBlockRequest,
   AskBlockResponse,
-  GenerateAtlasRequest,
-  ModuleGuideRequest,
   ApiResponseMap,
   SwitchRepoRequest,
   SwitchRepoResponse,
@@ -23,7 +20,7 @@ import type {
   TreeResponse,
   UsageResponse,
 } from '../../../shared/api.js'
-export type { AnalysisMode, AnalyzeStreamEvent, AskBlockRequest as AskBlockParams } from '../../../shared/api.js'
+export type { AnalysisMode, AnalyzeStreamEvent } from '../../../shared/api.js'
 
 async function jsonOrThrow<T>(res: Response): Promise<T> {
   const data = await res.json()
@@ -69,20 +66,6 @@ export async function fetchFile(relPath: string, provider: string): Promise<File
     await fetch(
       `/api/file?path=${encodeURIComponent(relPath)}&provider=${encodeURIComponent(provider)}`,
     ),
-  )
-}
-
-export async function analyzeFile(
-  relPath: string,
-  provider: string,
-  force = false,
-): Promise<AnalyzeFileResponse> {
-  return jsonOrThrow(
-    await fetch('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: relPath, provider, force } satisfies AnalyzeFileRequest),
-    }),
   )
 }
 
@@ -180,25 +163,15 @@ export async function savePrompts(cfg: PromptConfig): Promise<PromptsResponse> {
   )
 }
 
-export async function fetchAtlas(provider: string, includeTree = false): Promise<AtlasResponse> {
-  return jsonOrThrow(await fetch(`/api/atlas?provider=${encodeURIComponent(provider)}${includeTree ? '&includeTree=1' : ''}`))
+export async function fetchFacts(repoHash: string, q: string, page: number, signal?: AbortSignal): Promise<ApiResponseMap['/api/facts']> {
+  const query = new URLSearchParams({ repoHash, section: 'symbols', q, page: String(page) })
+  return jsonOrThrow(await fetch('/api/facts?' + query, { signal }))
 }
 
-export async function generateAtlas(provider: string, force = false, signal?: AbortSignal): Promise<AtlasResponse> {
-  return jsonOrThrow(
-    await fetch('/api/atlas', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, force } satisfies GenerateAtlasRequest),
-      signal,
-    }),
-  )
-}
-
-export async function generateModuleGuide(params: ModuleGuideRequest, signal?: AbortSignal): Promise<ApiResponseMap['/api/module-guide']> {
-  return jsonOrThrow(await fetch('/api/module-guide', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params), signal,
-  }))
+export async function fetchAtlas(provider: string, includeTree = false): Promise<HomeAtlasResponse> {
+  const params = new URLSearchParams({ provider })
+  if (includeTree) params.set('includeTree', '1')
+  return jsonOrThrow(await fetch('/api/atlas?' + params))
 }
 
 export async function askAboutBlock(params: AskBlockRequest, signal?: AbortSignal): Promise<AskBlockResponse> {

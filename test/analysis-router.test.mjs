@@ -36,6 +36,17 @@ test('streaming API summarizes last, reuses cache, and invalidates changes in im
       const server = http.createServer(createRequestHandler({ initialRootDir: root, defaultModel: 'test', webDistDir: root }))
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
       const base = 'http://127.0.0.1:' + server.address().port
+      const checkMarkers = async expected => {
+        const tree = await originalFetch(base + '/api/tree').then(res => res.json())
+        const home = await originalFetch(base + '/api/atlas?includeTree=1&view=home').then(res => res.json())
+        assert.deepEqual(tree.cachedPaths, expected)
+        assert.deepEqual(home.fileTree.cachedPaths, expected)
+      }
+      const dependencies = () => {
+        const dir = path.join(process.env.HOME, '.code-lens-cache')
+        return fs.readdirSync(dir).filter(n => n.startsWith('_file-'))
+          .flatMap(n => JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')).dependencyFiles)
+      }
       const analyze = async () => {
         const res = await originalFetch(base + '/api/analyze-stream', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -45,23 +56,27 @@ test('streaming API summarizes last, reuses cache, and invalidates changes in im
       }
       try {
         const first = await analyze()
-        assert.ok(first.findIndex(event => event.type === 'overview') > first.findLastIndex(event => event.type === 'batch'))
+        assert.ok(first.findIndex(event => event.type === 'summarizing') > first.findLastIndex(event => event.type === 'batch'))
         assert.equal(first.at(-1).type, 'done')
         assert.equal(first.at(-1).cached, false)
-        assert.ok(first.at(-1).annotation.dependencyFiles.some(file => file.path === 'barrel.ts'))
+        assert.ok(dependencies().some(file => file.path === 'barrel.ts'))
+        await checkMarkers(['main.ts'])
         const calls = modelCalls
         const cached = await analyze()
         assert.equal(cached.at(-1).cached, true)
         assert.equal(modelCalls, calls)
         fs.writeFileSync(path.join(root, 'impl.ts'), 'export function scale(x: number) { return x * 3 }\\n')
+        await checkMarkers([])
+        assert.equal(modelCalls, calls)
         const file = await originalFetch(base + '/api/file?path=main.ts&provider=test').then(res => res.json())
         assert.equal(file.cached, false)
         assert.equal((await analyze()).at(-1).cached, false)
         fs.writeFileSync(path.join(root, 'impl2.ts'), 'export function scale(x: number) { return x * 4 }\\n')
         fs.writeFileSync(path.join(root, 'barrel.ts'), "export { scale as adjust } from './impl2.js'\\n")
+        await checkMarkers([])
         const changed = await analyze()
         assert.equal(changed.at(-1).cached, false)
-        assert.ok(changed.at(-1).annotation.dependencyFiles.some(file => file.path === 'impl2.ts'))
+        assert.ok(dependencies().some(file => file.path === 'impl2.ts'))
       } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }
     `
     execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {

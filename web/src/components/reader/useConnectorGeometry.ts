@@ -101,7 +101,12 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
   const splitRef = useRef<HTMLDivElement>(null)
   const codePaneRef = useRef<HTMLDivElement>(null)
   const railRef = useRef<HTMLElement>(null)
+  const svgRef = useRef<SVGSVGElement>(null)
+  const bracketRef = useRef<SVGPathElement>(null)
+  const connectorRef = useRef<SVGPathElement>(null)
+  const dotRef = useRef<SVGCircleElement>(null)
   const [connectorGeom, setConnectorGeom] = useState<ConnectorGeom | null>(null)
+  const liveGeomRef = useRef<ConnectorGeom | null>(null)
   const cardElsRef = useRef<Record<string, HTMLDivElement | null>>({})
   const badgeElsRef = useRef<Record<string, HTMLButtonElement | null>>({})
   const rafRef = useRef<number>(0)
@@ -114,12 +119,43 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
     badgeElsRef.current[key] = el
   }, [])
 
-  const measureConnector = useCallback(() => {
+  const applyGeomToDom = useCallback((geom: ConnectorGeom) => {
+    const svgEl = svgRef.current
+    if (!svgEl) return
+    svgEl.setAttribute('width', String(geom.width))
+    svgEl.setAttribute('height', String(geom.height))
+    svgEl.setAttribute('viewBox', `0 0 ${geom.width} ${geom.height}`)
+    bracketRef.current?.setAttribute('d', geom.bracketPath)
+    connectorRef.current?.setAttribute('d', geom.connectorPath)
+    dotRef.current?.setAttribute('cx', String(geom.dotX))
+    dotRef.current?.setAttribute('cy', String(geom.dotY))
+  }, [])
+
+  const commitGeom = useCallback((next: ConnectorGeom | null, syncOnlyWhenSameKind = false) => {
+    const prev = liveGeomRef.current
+    liveGeomRef.current = next
+    if (
+      syncOnlyWhenSameKind &&
+      prev !== null &&
+      next !== null &&
+      prev.kind === next.kind &&
+      prev.color === next.color &&
+      svgRef.current !== null
+    ) {
+      applyGeomToDom(next)
+      return
+    }
+    if (prev === null && next === null) return
+    setConnectorGeom(next)
+    if (next) applyGeomToDom(next)
+  }, [applyGeomToDom])
+
+  const measureConnector = useCallback((fromScroll = false) => {
     const splitEl = splitRef.current
     const codePaneEl = codePaneRef.current
     const railEl = railRef.current
     if (!splitEl || !codePaneEl || !railEl || !showNotes || visibleCards.length === 0) {
-      setConnectorGeom(null)
+      commitGeom(null)
       return
     }
 
@@ -141,7 +177,7 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
       const pair = findVisibleLineEl(hoveredKeyLine.startLine, hoveredKeyLine.endLine)
       const owner = visibleCards.find((c) => c.segKey === hoveredKeyLine.segKey)
       if (badgeEl && pair) {
-        setConnectorGeom(
+        commitGeom(
           buildCrossScrollConnector(
             splitEl,
             railEl,
@@ -151,6 +187,7 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
             'preview',
             owner?.accentColor || '#4f46e5',
           ),
+          fromScroll,
         )
         return
       }
@@ -167,7 +204,7 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
           const badgeEl = badgeElsRef.current[`${item.segKey}:${klIdx}`]
           const pair = findVisibleLineEl(highlightRange.start, highlightRange.end)
           if (badgeEl && pair) {
-            setConnectorGeom(
+            commitGeom(
               buildCrossScrollConnector(
                 splitEl,
                 railEl,
@@ -177,6 +214,7 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
                 'pinned',
                 '#d97706',
               ),
+              fromScroll,
             )
             return
           }
@@ -191,7 +229,7 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
         activeCardItem.lastVisibleLine,
       )
       if (cardEl && pair) {
-        setConnectorGeom(
+        commitGeom(
           buildCrossScrollConnector(
             splitEl,
             railEl,
@@ -202,24 +240,21 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
             activeCardItem.accentColor,
             true,
           ),
+          fromScroll,
         )
         return
       }
     }
 
-    setConnectorGeom(null)
-  }, [showNotes, visibleCards, hoveredKeyLine, highlightRange, activeCardItem])
+    commitGeom(null)
+  }, [showNotes, visibleCards, hoveredKeyLine, highlightRange, activeCardItem, commitGeom])
 
   const scheduleMeasureConnector = useCallback(() => {
-    if (rafRef.current) return
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = 0
-      measureConnector()
-    })
+    measureConnector(true)
   }, [measureConnector])
 
   useLayoutEffect(() => {
-    measureConnector()
+    measureConnector(false)
   }, [measureConnector, noteWidth, foldedLines, qaBySeg, openAskKey])
 
   useEffect(() => {
@@ -233,7 +268,21 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
     if (railRef.current) railRef.current.scrollTop = 0
     cardElsRef.current = {}
     badgeElsRef.current = {}
+    liveGeomRef.current = null
     setConnectorGeom(null)
   }, [filePath])
-  return { splitRef, codePaneRef, railRef, cardElsRef, registerCardEl, registerBadgeEl, connectorGeom, scheduleMeasureConnector }
+  return {
+    splitRef,
+    codePaneRef,
+    railRef,
+    svgRef,
+    bracketRef,
+    connectorRef,
+    dotRef,
+    cardElsRef,
+    registerCardEl,
+    registerBadgeEl,
+    connectorGeom,
+    scheduleMeasureConnector,
+  }
 }

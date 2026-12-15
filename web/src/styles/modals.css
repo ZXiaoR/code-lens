@@ -18,8 +18,33 @@
 .modal-head {
   padding: 1rem 1.25rem; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between;
+  gap: 0.75rem; flex-wrap: wrap;
 }
 .modal-head h3 { font-size: 0.98rem; font-weight: 700; }
+.modal-head-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.btn-clear-cache {
+  color: var(--ink-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.btn-clear-cache:hover:not(:disabled) {
+  color: #be123c;
+  background: #fff1f2;
+  border-color: #fecdd3;
+}
+.btn-clear-cache:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.usage-cache-notice {
+  margin: 0;
+  padding: 0.55rem 0.85rem;
+  border-radius: 8px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #3730a3;
+  font-size: 0.82rem;
+}
 
 .modal-body {
   padding: 1.15rem 1.25rem; overflow-y: auto;
@@ -60,19 +85,6 @@
   border: none; border-radius: 4px; padding: 0.15rem 0.45rem; cursor: pointer;
 }
 .prompt-toggle:hover { color: var(--brand); }
-
-.prompt-trigger {
-  position: relative;
-}
-.custom-dot {
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--brand);
-}
 
 .prompt-modal {
   max-width: 740px;

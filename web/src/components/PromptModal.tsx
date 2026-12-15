@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { fetchPrompts, savePrompts } from '../api/client'
 import type { PromptConfig, PromptPreset } from '../types'
 
 interface PromptModalProps {
   open: boolean
   onClose: () => void
-  onSaved: (isCustom: boolean) => void
+  onSaved: (isCustom: boolean, analysisChanged: boolean) => void
 }
 
 type SlotKey = 'block' | 'overview' | 'ask'
@@ -24,6 +24,7 @@ const PRESET_TAGS: Record<string, string> = {
 }
 
 export function PromptModal({ open, onClose, onSaved }: PromptModalProps) {
+  const original = useRef<PromptConfig | null>(null)
   const [draft, setDraft] = useState<PromptConfig>({ block: '', overview: '', ask: '' })
   const [defaults, setDefaults] = useState<PromptConfig>({ block: '', overview: '', ask: '' })
   const [presets, setPresets] = useState<PromptPreset[]>([])
@@ -36,6 +37,7 @@ export function PromptModal({ open, onClose, onSaved }: PromptModalProps) {
     setError('')
     fetchPrompts()
       .then((res) => {
+        original.current = res.current
         setDraft(res.current)
         setDefaults(res.defaults)
         setPresets(res.presets)
@@ -83,7 +85,8 @@ export function PromptModal({ open, onClose, onSaved }: PromptModalProps) {
     setError('')
     try {
       const res = await savePrompts(draft)
-      onSaved(res.isCustom)
+      const previous = original.current
+      onSaved(res.isCustom, previous?.block !== res.current.block || previous.overview !== res.current.overview)
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))

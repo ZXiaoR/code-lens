@@ -1,4 +1,4 @@
-import type Parser from 'web-tree-sitter'
+import type { Node } from 'web-tree-sitter'
 import { nodeStartLine, nodeEndLine, isCommentNode, CLASS_LIKE_TYPES, FUNCTION_LIKE_TYPES, TYPE_LIKE_TYPES, STRUCT_OR_ENUM_TYPES, IMPORT_NODE_TYPES } from './nodes.js'
 
 const CHAIN_CLAUSE_TYPES = new Set([
@@ -117,7 +117,7 @@ export function computeIndentFoldRanges(lines: string[]): [number, number][] {
   return Array.from(ranges.entries()).sort((a, b) => a[0] - b[0])
 }
 
-export function extractFoldRangesFromTree(rootNode: Parser.SyntaxNode): [number, number][] {
+export function extractFoldRangesFromTree(rootNode: Node): [number, number][] {
   const rangeMap = new Map<number, number>()
   const setRange = (start, end) => {
     if (end <= start) return

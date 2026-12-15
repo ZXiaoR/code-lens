@@ -9,8 +9,6 @@ import {
   fetchPrompts,
   fetchTree,
   fetchUsage,
-  generateAtlas,
-  generateModuleGuide,
   resolveImport,
   resolveSymbol,
   switchRepo,
@@ -23,7 +21,7 @@ import { RepoAtlas } from './components/RepoAtlas'
 import { TopBar } from './components/TopBar'
 import { UsageModal } from './components/UsageModal'
 import type {
-  AtlasResponse,
+  HomeAtlasResponse,
   FileAnnotation,
   FileResponse,
   OllamaStatus,
@@ -36,7 +34,6 @@ interface LiveJob {
   model: string
   statusText: string
   annotation?: FileAnnotation
-  mode?: AnalysisMode
   targetStartLine?: number
 }
 
@@ -67,13 +64,12 @@ export function App() {
   const [usageModalOpen, setUsageModalOpen] = useState(false)
   const [promptModalOpen, setPromptModalOpen] = useState(false)
   const [isCustomPrompt, setIsCustomPrompt] = useState(false)
-  const [atlasData, setAtlasData] = useState<AtlasResponse | null>(null)
-  const [atlasGenerating, setAtlasGenerating] = useState(false)
-  const [guidePath, setGuidePath] = useState('')
+  const [atlasData, setAtlasData] = useState<HomeAtlasResponse | null>(null)
   const [clearingCache, setClearingCache] = useState(false)
   const [cacheNotice, setCacheNotice] = useState('')
   const [atlasError, setAtlasError] = useState('')
   const [jumpTarget, setJumpTarget] = useState<{ symbol?: string; line?: number; seq: number } | null>(null)
+  const promptRevisionRef = useRef(0)
   const fileRequestRef = useRef(0)
   const atlasLoadRef = useRef(0)
   const treeLoadRef = useRef(0)
@@ -82,21 +78,12 @@ export function App() {
   currentPathRef.current = currentFile?.path ?? null
   const providerRef = useRef(provider)
   providerRef.current = provider
-  const atlasControllerRef = useRef<AbortController | null>(null)
   const jobControllersRef = useRef<Map<string, AbortController>>(new Map())
-
-  const cancelAtlas = useCallback(() => {
-    atlasControllerRef.current?.abort()
-    atlasControllerRef.current = null
-    setAtlasGenerating(false)
-    setGuidePath('')
-  }, [])
 
   useEffect(() => () => {
     fileRequestRef.current++
     atlasLoadRef.current++
     treeLoadRef.current++
-    atlasControllerRef.current?.abort()
     jobControllersRef.current.forEach((controller) => controller.abort())
   }, [])
 
@@ -135,7 +122,7 @@ export function App() {
   }, [cacheNotice])
 
   const handleClearCache = async () => {
-    if (clearingCache || atlasControllerRef.current || jobControllersRef.current.size) return
+    if (clearingCache || jobControllersRef.current.size) return
     const request = ++atlasLoadRef.current
     setClearingCache(true)
     setCacheNotice('')
@@ -144,8 +131,8 @@ export function App() {
       const { removed } = await clearProjectCache(rootDir)
       if (request !== atlasLoadRef.current) return
       setCachedPaths(new Set())
+      reloadCurrentFile()
       setCacheHits(0)
-      setAtlasData(prev => prev && { ...prev, moduleGuides: [], atlas: null, cached: false })
       setCacheNotice(removed ? `已清除当前项目的 ${removed} 项缓存` : '当前项目暂无可清除的缓存')
       await loadAtlas(providerRef.current)
     } catch (error) {
@@ -154,50 +141,6 @@ export function App() {
       setClearingCache(false)
     }
   }
-
-  const handleGenerateAtlas = useCallback(
-    async (force: boolean, modulePath = '') => {
-      if (atlasControllerRef.current) return
-      const repoHash = atlasData?.staticInfo.repoHash
-      if (modulePath && !repoHash) return
-      const controller = new AbortController()
-      atlasControllerRef.current = controller
-      setGuidePath(modulePath)
-      setAtlasGenerating(true)
-      setAtlasError('')
-      try {
-        if (modulePath && repoHash) {
-          const { guide, cached } = await generateModuleGuide({
-            repoHash, path: modulePath, provider: providerRef.current, force,
-          }, controller.signal)
-          if (controller.signal.aborted || guide.provider !== providerRef.current) return
-          setAtlasData(prev => prev?.staticInfo.repoHash === repoHash ? {
-            ...prev, moduleGuides: [...(prev.moduleGuides || []).filter(g => g.path !== modulePath), guide],
-          } : prev)
-          if (cached) setCacheHits(n => n + 1)
-          else setSessionTokens(n => n + guide.usage.total)
-          return
-        }
-        const res = await generateAtlas(providerRef.current, force, controller.signal)
-        if (controller.signal.aborted) return
-        setAtlasData(res)
-        if (!res.cached && res.atlas?.usage?.total) {
-          setSessionTokens((n) => n + (res.atlas?.usage?.total || 0))
-        }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          const message = err instanceof Error ? err.message : String(err)
-          setAtlasError(modulePath ? modulePath + ' · ' + message : message)
-        }
-      } finally {
-        if (atlasControllerRef.current === controller) {
-          atlasControllerRef.current = null
-          setAtlasGenerating(false)
-        }
-      }
-    },
-    [atlasData?.staticInfo.repoHash],
-  )
 
   const refreshMeta = useCallback(
     async (reloadData = false) => {
@@ -210,6 +153,7 @@ export function App() {
         setOllamaStatus(meta.ollamaStatus || (meta.availableProviders.length ? 'ready' : 'no_models'))
         if (meta.recommendedModel) setRecommendedModel(meta.recommendedModel)
         setAvailableProviders(meta.availableProviders)
+        if (meta.defaultProvider !== providerRef.current) setCachedPaths(new Set())
         setProvider(meta.defaultProvider)
         if (reloadData) {
           await loadAtlas(meta.defaultProvider)
@@ -261,22 +205,20 @@ export function App() {
         ...prev,
         [key]: {
           path: targetPath,
-          model, mode, targetStartLine,
+          model, targetStartLine,
           statusText: mode === 'overview' ? `正在准备文件导览 (${model})...` : `正在准备精读 (${model})...`,
         },
       }))
 
+      const revision = promptRevisionRef.current
       let reportedTokens = 0
       try {
         await analyzeFileStream(targetPath, model, force, {
           signal: ac.signal, mode, targetStartLine,
           onEvent: (evt) => {
             if (ac.signal.aborted || jobControllersRef.current.get(key) !== ac) return
-            if ('annotation' in evt && evt.annotation) {
+            if ('annotation' in evt) {
               const annotation = evt.annotation
-              if (currentPathRef.current === targetPath && providerRef.current === model) {
-                setCurrentFile((prev) => prev?.path === targetPath ? { ...prev, annotation } : prev)
-              }
               if (!(evt.type === 'done' && evt.cached)) {
                 const total = annotation.usage?.total || 0
                 if (total > reportedTokens) {
@@ -286,13 +228,23 @@ export function App() {
                 reportedTokens = total
               }
             }
+            // A job may finish under the previous prompt settings. Keep its
+            // usage, but leave the current file and cache markers alone.
+            if (revision !== promptRevisionRef.current) return
+            if (providerRef.current === model && (evt.type === 'batch' || evt.type === 'done')) {
+              setCachedPaths(prev => prev.has(targetPath) ? prev : new Set(prev).add(targetPath))
+              if (currentPathRef.current === targetPath) {
+                const cached = evt.type === 'done' && evt.cached
+                setCurrentFile(prev => prev?.path === targetPath ? { ...prev, cached, annotation: evt.annotation } : prev)
+              }
+            }
             if (evt.type === 'init') {
               const initAnn = evt.annotation
               setRunningJobs((prev) => ({
                 ...prev,
                 [key]: {
                   path: targetPath,
-                  model, mode, targetStartLine,
+                  model, targetStartLine,
                   statusText: mode === 'overview' ? '正在生成文件导览...' :
                     mode === 'section' ? `正在精读 L${targetStartLine} 起的代码段...` :
                     `正在精读 · 剩余 ${evt.totalBatches} 批...`,
@@ -316,26 +268,6 @@ export function App() {
                 const cur = prev[key]
                 return cur ? { ...prev, [key]: { ...cur, statusText: evt.kind === 'quick' ? '正在生成文件导览...' : '正在汇总全文概览...' } } : prev
               })
-            } else if (evt.type === 'overview') {
-              setRunningJobs((prev) => {
-                const cur = prev[key]
-                if (!cur) return prev
-                return {
-                  ...prev,
-                  [key]: {
-                    ...cur,
-                    statusText: `文件概览已生成 · 正在保存缓存...`,
-                    annotation: evt.annotation || (cur.annotation
-                      ? {
-                          ...cur.annotation,
-                          summary: evt.summary,
-                          flow: evt.flow,
-                          segments: evt.segments ?? cur.annotation.segments,
-                        }
-                      : cur.annotation),
-                  },
-                }
-              })
             } else if (evt.type === 'batch') {
               setRunningJobs((prev) => {
                 const cur = prev[key]
@@ -348,32 +280,18 @@ export function App() {
                       evt.batchIndex < evt.totalBatches
                         ? `正在精读 ${evt.batchIndex}/${evt.totalBatches} 批`
                         : mode === 'section' ? '本段精读已保存' : '段落已读完 · 正在汇总全文概览...',
-                    annotation: evt.annotation || (cur.annotation
-                      ? { ...cur.annotation, segments: evt.segments }
-                      : cur.annotation),
+                    annotation: evt.annotation,
                   },
                 }
               })
-            } else if (evt.type === 'done') {
-              if (providerRef.current === model) {
-                setCachedPaths((prev) => new Set(prev).add(targetPath))
-              }
-              if (evt.cached) {
-                setCacheHits((n) => n + 1)
-              }
-              if (currentPathRef.current === targetPath && providerRef.current === model) {
-                setCurrentFile((prev) =>
-                  prev && prev.path === targetPath
-                    ? { ...prev, cached: evt.cached, annotation: evt.annotation }
-                    : prev,
-                )
-              }
+            } else if (evt.type === 'done' && evt.cached) {
+              setCacheHits(n => n + 1)
             }
           },
         })
       } catch (err) {
         if (ac.signal.aborted || (err as Error)?.name === 'AbortError') return
-        if (currentPathRef.current === targetPath) {
+        if (revision === promptRevisionRef.current && providerRef.current === model && currentPathRef.current === targetPath) {
           setErrorStatus({
             path: targetPath,
             text: `分析失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -397,10 +315,9 @@ export function App() {
   const openFile = useCallback(
     async (
       relPath: string,
-      opts: { recordHistory?: boolean; model?: string; targetSymbol?: string; targetLine?: number } = {},
+      opts: { recordHistory?: boolean; targetSymbol?: string; targetLine?: number } = {},
     ) => {
       const request = ++fileRequestRef.current
-      const model = opts.model ?? provider
       const recordHistory = opts.recordHistory ?? true
 
       if (recordHistory && currentPathRef.current && currentPathRef.current !== relPath) {
@@ -410,7 +327,7 @@ export function App() {
 
       setErrorStatus(null)
       try {
-        const data = await fetchFile(relPath, model)
+        const data = await fetchFile(relPath, provider)
         if (request !== fileRequestRef.current) return false
         setCurrentFile(data)
         if (opts.targetSymbol || opts.targetLine) {
@@ -426,10 +343,15 @@ export function App() {
           }
           return next
         })
-        if (data.cached && data.annotation) {
-          setCachedPaths((prev) => new Set(prev).add(relPath))
-          setCacheHits((n) => n + 1)
-        }
+        const hit = Boolean(data.cached && data.annotation)
+        setCachedPaths(prev => {
+          if (prev.has(relPath) === hit) return prev
+          const next = new Set(prev)
+          if (hit) next.add(relPath)
+          else next.delete(relPath)
+          return next
+        })
+        if (hit) setCacheHits(n => n + 1)
         return true
       } catch (err) {
         if (request !== fileRequestRef.current) return false
@@ -456,9 +378,7 @@ export function App() {
     async (targetPath: string) => {
       fileRequestRef.current++
       atlasLoadRef.current++
-      cancelAtlas()
       const res = await switchRepo(targetPath)
-      cancelAtlas()
       jobControllersRef.current.forEach((controller) => controller.abort())
       jobControllersRef.current.clear()
       setRunningJobs({})
@@ -476,21 +396,25 @@ export function App() {
       setCacheNotice('')
       await loadAtlas(providerRef.current)
     },
-    [loadAtlas, cancelAtlas],
+    [loadAtlas],
   )
 
-  const handleChangeProvider = useCallback(
-    async (nextModel: string) => {
-      cancelAtlas()
-      setAtlasData(null)
-      setProvider(nextModel)
-      await loadAtlas(nextModel)
-      if (currentPathRef.current) {
-        void openFile(currentPathRef.current, { recordHistory: false, model: nextModel })
-      }
-    },
-    [loadAtlas, openFile, cancelAtlas],
-  )
+  const reloadCurrentFile = useCallback(() => {
+    fileRequestRef.current++
+    if (!currentPathRef.current) return
+    setCurrentFile(prev => prev && { ...prev, cached: false, annotation: null })
+    void openFile(currentPathRef.current, { recordHistory: false })
+  }, [openFile])
+
+  // A provider change can come from the selector or a connection recheck.
+  useEffect(reloadCurrentFile, [reloadCurrentFile])
+
+  function handleChangeProvider(nextModel: string) {
+    setAtlasData(null)
+    setCachedPaths(new Set())
+    setProvider(nextModel)
+    void loadAtlas(nextModel)
+  }
 
   const handleGoBack = useCallback(() => {
     setFileHistory((prev) => {
@@ -532,7 +456,7 @@ export function App() {
     currentFile && activeJob?.annotation
       ? { ...currentFile, cached: false, annotation: activeJob.annotation }
       : currentFile
-  const isCurrentError = Boolean(currentFile && errorStatus?.path === currentFile.path)
+  const isCurrentError = Boolean(currentFile && errorStatus)
   const effectiveStatusText = activeJob
     ? activeJob.statusText
     : isCurrentError && errorStatus
@@ -562,7 +486,7 @@ export function App() {
         isCustomPrompt={isCustomPrompt}
         onOpenUsage={() => setUsageModalOpen(true)}
         onOpenPrompts={() => setPromptModalOpen(true)}
-        onGoHome={() => { fileRequestRef.current++; setCurrentFile(null); void loadAtlas(provider) }}
+        onGoHome={() => { fileRequestRef.current++; setErrorStatus(null); setCurrentFile(null); void loadAtlas(provider) }}
         isHome={!currentFile}
       />
       <OllamaSetupBanner
@@ -575,13 +499,14 @@ export function App() {
       <div className="layout">
         <FileTree
           tree={tree}
+          repoHash={atlasData?.staticInfo.repoHash}
           activePath={currentFile?.path ?? null}
           cachedPaths={cachedPaths}
           analyzingPaths={analyzingPaths}
           expandedDirs={expandedDirs}
           onToggleDir={handleToggleDir}
           onCollapseAll={() => setExpandedDirs(new Set())}
-          onSelectFile={(p) => void openFile(p)}
+          onSelectFile={(p, targetLine) => void openFile(p, { targetLine })}
         />
         {currentFile ? (
           <CodeReader
@@ -609,19 +534,8 @@ export function App() {
         ) : (
           <RepoAtlas
             data={atlasData}
-            cachedPaths={cachedPaths}
-            canUseModel={ollamaStatus === 'ready'}
-            generating={atlasGenerating}
-            guidePath={guidePath}
-            onGenerateModule={(path, force) => void handleGenerateAtlas(force, path)}
-            clearingCache={clearingCache}
             cacheNotice={cacheNotice}
-            fileBusy={Object.keys(runningJobs).length > 0}
-            onClearCache={handleClearCache}
-            error={atlasError}
-            onCancel={cancelAtlas}
-            onGenerate={(force) => void handleGenerateAtlas(force)}
-            onSelectFile={(p, targetLine) => void openFile(p, { targetLine })}
+            error={atlasError || errorStatus?.text || ''}
           />
         )}
       </div>
@@ -630,14 +544,25 @@ export function App() {
         open={usageModalOpen}
         onClose={() => setUsageModalOpen(false)}
         onOpenFile={(p) => void openFile(p)}
+        repoName={repoName}
+        clearingCache={clearingCache}
+        clearDisabled={clearingCache || Object.keys(runningJobs).length > 0 || !rootDir}
+        cacheNotice={cacheNotice}
+        onClearCache={handleClearCache}
       />
 
       <PromptModal
         open={promptModalOpen}
         onClose={() => setPromptModalOpen(false)}
-        onSaved={(custom) => {
+        onSaved={(custom, analysisChanged) => {
           setIsCustomPrompt(custom)
-          void loadTree(provider)
+          if (!analysisChanged) return
+          promptRevisionRef.current++
+          setRunningJobs(jobs => Object.fromEntries(Object.entries(jobs).map(([key, job]) =>
+            [key, { ...job, annotation: undefined, statusText: '正在完成旧提示词的分析…' }])))
+          setCachedPaths(new Set())
+          reloadCurrentFile()
+          void loadTree(providerRef.current).catch(() => {})
         }}
       />
     </div>

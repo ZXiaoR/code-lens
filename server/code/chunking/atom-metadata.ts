@@ -1,7 +1,5 @@
-import type { AtomicUnit } from '../types.js'
-
 export const CONTROL_WORDS = new Set([
-  'if', 'for', 'while', 'switch', 'catch', 'else', 'try', 'do', 'return',
+  'if', 'for', 'while', 'switch', 'case', 'catch', 'else', 'try', 'do', 'return',
   'throw', 'new', 'delete', 'typeof', 'void', 'yield', 'await',
 ])
 
@@ -63,6 +61,10 @@ export function detectUnitParentKind(lines: string[], startLine: number, endLine
     if (arrowM) {
       return { parentKind: 'function', symbol: arrowM[1], headerLine: ln }
     }
+    const shellFnM = t.match(/^([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/)
+    if (shellFnM && !CONTROL_WORDS.has(shellFnM[1])) {
+      return { parentKind: 'function', symbol: shellFnM[1], headerLine: ln }
+    }
     break
   }
   return { parentKind: null, symbol: null, headerLine: startLine }
@@ -89,47 +91,23 @@ export function extractSymbolName(code: string): string | null {
       ) ||
       t.match(
         /^(?:(?:public|private|protected|static|readonly|override|abstract|async|pub(?:\([^)]*\))?|unsafe|const|fn|def)\s+)*(?:(?:get|set)\s+)?([A-Za-z_$#][\w$]*)\s*(?:<|\(|=)/,
-      )
+      ) ||
+      t.match(/^([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/)
     if (m && m[1] && !CONTROL_WORDS.has(m[1])) return m[1]
     break
   }
   return null
 }
 
-export function classifyAtomComplexity(lines: string[], startLine: number, endLine: number, kind: string): Pick<AtomicUnit, 'isThin' | 'isHeavyCore' | 'codeLineCount'> {
-  if (kind === 'import') {
-    return { isThin: false, isHeavyCore: false, codeLineCount: endLine - startLine + 1 }
+// Only minor declarations can coalesce. Type declarations use a shorter limit.
+export function isThinDeclaration(lines: string[], start: number, end: number): boolean {
+  let count = 0
+  let limit = 26
+  for (let line = start; line <= end; line++) {
+    const text = lines[line - 1].trim()
+    if (isCommentOrBlank(text)) continue
+    if (!count && /^(?:export\s+)?(?:interface|type|enum)\b/.test(text)) limit = 16
+    if (++count > limit || /\b(?:if|for|while|switch|case|try|catch|match|select)\b/.test(text)) return false
   }
-  const codeLines: string[] = []
-  for (let ln = startLine; ln <= endLine; ln++) {
-    const t = lines[ln - 1].trim()
-    if (!t || t.startsWith('//') || t.startsWith('/*') || t.startsWith('*') || t.startsWith('*/') || t.startsWith('#')) {
-      continue
-    }
-    codeLines.push(t)
-  }
-  const codeLineCount = codeLines.length
-  if (codeLineCount === 0) {
-    return { isThin: true, isHeavyCore: false, codeLineCount: 0 }
-  }
-
-  const joined = codeLines.join('\n')
-  const hasControlFlow = /\b(?:if|for|while|switch|try|catch|match|select)\b/.test(joined)
-  const firstCode = codeLines[0]
-  const isTypeOrInterface = /^(?:export\s+)?(?:interface|type|enum)\b/.test(firstCode)
-
-  if (isTypeOrInterface && !hasControlFlow && codeLineCount <= 36) {
-    return { isThin: codeLineCount <= 16, isHeavyCore: false, codeLineCount }
-  }
-  if (kind === 'minor' && !hasControlFlow && codeLineCount <= 26) {
-    return { isThin: true, isHeavyCore: false, codeLineCount }
-  }
-  // Thin 1-2 statement getter/setter/delegation wrapper without branching or nested closures
-  if (!hasControlFlow && !/=>/.test(joined) && codeLineCount <= 6) {
-    return { isThin: true, isHeavyCore: false, codeLineCount }
-  }
-
-  const totalSpan = endLine - startLine + 1
-  const isHeavyCore = hasControlFlow && (codeLineCount >= 16 || totalSpan >= 22)
-  return { isThin: false, isHeavyCore, codeLineCount }
+  return true
 }

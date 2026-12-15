@@ -1,7 +1,7 @@
-import type { AnalyzeOptions, BatchPayload, ModelBlock } from './types.js'
+import type { AnalysisContext, AnalyzeOptions, BatchPayload, ModelBlock } from './types.js'
 import type { CodeSegment, FileAnnotation, FileOverview, KeyLine } from '../../shared/api.js'
 import type { SourceBlock } from '../code/types.js'
-import type { OllamaJsonOptions } from '../llm/ollama-json.js'
+import type { FileCheckpoint } from '../storage/cache.js'
 import { ANALYSIS_PROFILE, buildQuickGuideContext, buildSourceContext, estimateTokens, packEvidence, planAnalysisBatches, prepareAnalysisContext } from './context.js'
 import {
   OVERVIEW_SCHEMA,
@@ -15,14 +15,13 @@ import { ModelOutputError, requestOllamaJson } from '../llm/ollama-json.js'
 import { warmAstForPath } from '../code/ast.js'
 import {
   PALETTE,
-  applySemanticSections,
+  chunkSourceIntoBlocks,
   buildLocalTrivialSegment,
   buildPendingSegment,
-  extractAtomicUnits,
 } from '../code/chunker.js'
 import { DEFAULT_PROMPTS } from './prompts.js'
 import { runModelTask } from '../llm/model-tasks.js'
-import { getOllamaBaseUrl, formatOllamaHttpError } from '../llm/ollama-client.js'
+import { getOllamaBaseUrl } from '../llm/ollama-client.js'
 
 function buildBlockPrompt(relPath, instruction) {
   return [
@@ -63,8 +62,14 @@ function parseKeyLines(rawKeyLines, blockStart, blockEnd) {
   return out
 }
 
-function callOllama(options: OllamaJsonOptions) {
-  return requestOllamaJson({ ...options, formatHttpError: formatOllamaHttpError })
+// Keep persisted metadata and legacy fields out of every reader response.
+export function readerAnnotation(value: FileCheckpoint): FileAnnotation {
+  const { summary, flow, overviewKind, guideEvidence, provider, usage, elapsedMs, completedCount, totalCount, complete } = value
+  const segments = value.segments.map(({ startLine, endLine, parentGroup, importance, title, category, color,
+    note, why, keyLines, pitfalls, pending, points }) => ({
+    startLine, endLine, parentGroup, importance, title, category, color, note, why, keyLines, pitfalls, pending, points,
+  }))
+  return { summary, flow, overviewKind, guideEvidence, provider, usage, elapsedMs, completedCount, totalCount, complete, segments }
 }
 
 export async function analyzeFileWithOllama({
@@ -78,15 +83,13 @@ export async function analyzeFileWithOllama({
   mode = 'full',
   force = false,
   targetStartLine,
-  seed,
   loadCheckpoint,
   onCheckpoint,
-}: AnalyzeOptions): Promise<FileAnnotation> {
+}: AnalyzeOptions): Promise<FileCheckpoint> {
   const startedAt = Date.now()
   await warmAstForPath(relPath)
   const lines = content.split('\n')
-  const atoms = extractAtomicUnits(lines, relPath)
-  const blocks = applySemanticSections(lines, atoms, null)
+  const blocks = chunkSourceIntoBlocks(lines, relPath)
   const baseUrl = getOllamaBaseUrl()
 
   let totalInput = 0
@@ -116,23 +119,18 @@ export async function analyzeFileWithOllama({
   const blockPrompt = buildBlockPrompt(relPath, prompts?.block)
   // Include schema/retry overhead in planning, even though the schema itself is
   // sent via the Ollama format field rather than duplicated in the prompt.
-  const planningPrompt = blockPrompt + JSON.stringify(blockSchema(blocks.map((b) => b.id))) + ' '.repeat(1024)
+  // A batch spends at least 260 output tokens per block. Reserve the largest
+  // possible IDs for one batch, independent of the file's total block count.
+  const planningIds = llmBlocks.slice(-Math.ceil(ANALYSIS_PROFILE.outputTokens / 260)).map(b => b.id)
+  const planningPrompt = blockPrompt + JSON.stringify(blockSchema(planningIds)) + ' '.repeat(1024)
   if (!['overview', 'section', 'full'].includes(mode)) throw new Error('未知的阅读模式')
   const selectedBlocks = mode === 'overview' ? [] : mode === 'section'
     ? llmBlocks.filter((block) => block.startLine === targetStartLine) : llmBlocks
   if (mode === 'section' && selectedBlocks.length !== 1) throw new Error('指定章节已变更，请重新打开文件后再精读')
-  const context = await prepareAnalysisContext({ rootDir, relPath, content, blocks: selectedBlocks, signal })
+  let context: AnalysisContext | undefined
   let batchPayloads: BatchPayload[] = []
-  let previous: FileAnnotation | null = force && mode === 'full' ? null : seed || null
+  let previous: FileCheckpoint | null = null
   const savedSegments = new Map<string, CodeSegment>()
-  const restore = (annotation?: FileAnnotation | null) => {
-    if (!annotation || (force && mode === 'full')) return
-    previous = annotation
-    for (const segment of annotation.segments || []) {
-      if (!segment.pending) savedSegments.set(`${segment.startLine}:${segment.endLine}`, segment)
-    }
-  }
-  restore(seed)
   const byId = new Map<number, ModelBlock>()
   const buildCurrentSegments = (): CodeSegment[] =>
     blocks.map((b) => {
@@ -174,10 +172,12 @@ export async function analyzeFileWithOllama({
       }
     })
 
-  const snapshot = (overview: Partial<FileOverview> | null = previous): FileAnnotation => {
+  const snapshot = (overview: Partial<FileOverview> | null = previous): FileCheckpoint => {
     const segments = buildCurrentSegments()
     const manifest = new Map((previous?.dependencyFiles || []).map((file) => [file.path, file]))
-    for (const file of context.manifest) manifest.set(file.path, file)
+    for (const file of context?.manifest ?? []) manifest.set(file.path, file)
+    const resolutions = new Map([...(previous?.dependencyResolutions ?? []), ...(context?.resolutions ?? [])]
+      .map(item => [JSON.stringify([item.from, item.spec]), item]))
     return {
       summary: overview?.summary || '', flow: overview?.flow || '',
       overviewKind: overview?.overviewKind || (overview?.summary ? 'full' : undefined),
@@ -186,15 +186,12 @@ export async function analyzeFileWithOllama({
       usage: { input: totalInput, cachedInput: totalCachedInput, output: totalOutput,
         total: totalInput + totalOutput, estimated },
       prompt: blockPrompt,
-      dependencyFiles: [...manifest.values()],
-      unresolvedImports: [...new Set([...(previous?.unresolvedImports || []), ...context.unresolvedImports])],
+      dependencyFiles: [...manifest.values()], dependencyResolutions: [...resolutions.values()],
+      unresolvedImports: [...new Set([...(previous?.unresolvedImports || []), ...(context?.unresolvedImports ?? [])])],
       analysisVersion: 3, sourceRoot: rootDir, sourcePath: relPath,
       completedCount: llmBlocks.filter((block) => byId.has(block.id) || savedSegments.has(`${block.startLine}:${block.endLine}`)).length,
       totalCount: llmBlocks.length,
       complete: segments.every((segment) => !segment.pending),
-      contextStats: batchPayloads.map(({ mode, estimatedInputTokens, actualInputTokens, actualOutputTokens, included, omitted, numCtx }) => ({
-        mode, estimatedInputTokens, actualInputTokens, actualOutputTokens, included, omitted, numCtx,
-      })),
       analyzedAt: new Date().toISOString(), segments,
     }
   }
@@ -204,19 +201,19 @@ export async function analyzeFileWithOllama({
     await onCheckpoint?.(annotation)
     return annotation
   }
-  const sendInit = () => {
-    const annotation = snapshot()
-    onProgress?.({ type: 'init', segments: annotation.segments, annotation,
-      mode, totalBatches: batchPayloads.length, skippedCount: localSegments.size })
-  }
-  sendInit()
-
   return runModelTask(
     async () => {
-      restore(await loadCheckpoint?.())
+      // The checkpoint may have changed or been invalidated while queued.
+      if (!(force && mode === 'full')) previous = await loadCheckpoint?.() ?? null
+      for (const segment of previous?.segments ?? []) {
+        if (!segment.pending) savedSegments.set(`${segment.startLine}:${segment.endLine}`, segment)
+      }
       const needed = selectedBlocks.filter((block) => force || !savedSegments.has(`${block.startLine}:${block.endLine}`))
-      batchPayloads = planAnalysisBatches(context, needed, planningPrompt)
-      sendInit()
+      if (needed.length) {
+        context = await prepareAnalysisContext({ rootDir, relPath, content, blocks: needed, signal })
+        batchPayloads = planAnalysisBatches(context, needed, planningPrompt)
+      }
+      onProgress?.({ type: 'init', annotation: readerAnnotation(snapshot()), totalBatches: batchPayloads.length })
       if (mode === 'overview') {
         if (previous?.summary && !force) return snapshot()
         const prompt = [prompts?.overview || DEFAULT_PROMPTS.overview,
@@ -226,21 +223,20 @@ export async function analyzeFileWithOllama({
         ].join('\n')
         const guide = buildQuickGuideContext(relPath, blocks, prompt)
         onProgress?.({ type: 'summarizing', kind: 'quick' })
-        const result = await callOllama({ baseUrl, model, signal, prompt, userContent: guide.userContent,
+        const result = await requestOllamaJson({ baseUrl, model, signal, prompt, userContent: guide.userContent,
           schema: OVERVIEW_SCHEMA, numPredict: 768, maxOutputTokens: 1536,
           fixedNumCtx: ANALYSIS_PROFILE.numCtx, onUsage: addUsage,
           stage: `${relPath}：快速导览`,
           validate: (value) => typeof value?.summary === 'string' && value.summary.trim() && typeof value.flow === 'string',
         })
-        const annotation = await checkpoint({ ...result.parsed, overviewKind: 'quick', guideEvidence: guide.evidence })
-        onProgress?.({ type: 'overview', ...result.parsed, annotation, segments: annotation.segments, totalBatches: 0 })
-        return annotation
+        return checkpoint({ ...result.parsed, overviewKind: 'quick', guideEvidence: guide.evidence })
       }
+      let lastBatch: FileCheckpoint | undefined
       for (let bIdx = 0; bIdx < batchPayloads.length; bIdx++) {
         const { batch, userContent, numCtx } = batchPayloads[bIdx]
         let res
         try {
-          res = await callOllama({
+          res = await requestOllamaJson({
             baseUrl,
             model,
             prompt: blockPrompt,
@@ -260,7 +256,7 @@ export async function analyzeFileWithOllama({
           // Retry smaller independent tasks without discarding completed batches.
           const mid = Math.ceil(batch.length / 2)
           batchPayloads.splice(bIdx, 1, ...[batch.slice(0, mid), batch.slice(mid)]
-            .map((part) => buildSourceContext(context, part, planningPrompt)))
+            .map((part) => buildSourceContext(context!, part, planningPrompt)))
           bIdx--
           continue
         }
@@ -268,26 +264,20 @@ export async function analyzeFileWithOllama({
         for (const item of res.parsed.blocks) {
           byId.set(item.id, item)
         }
-        batchPayloads[bIdx].actualInputTokens = res.inputTokens
-        batchPayloads[bIdx].actualOutputTokens = res.outputTokens
-
-        const annotation = await checkpoint()
+        lastBatch = await checkpoint()
         onProgress?.({
           type: 'batch', batchIndex: bIdx + 1, totalBatches: batchPayloads.length,
-          annotation, segments: annotation.segments,
+          annotation: readerAnnotation(lastBatch),
         })
       }
 
       if (mode === 'section') {
-        const currentSegments = buildCurrentSegments()
-        const allSectionsDone = llmBlocks.length > 0 && currentSegments.every((s) => !s.pending)
+        const current = lastBatch ?? snapshot()
         const needsFullOverview =
           !previous?.summary || previous?.overviewKind === 'quick' || (force && llmBlocks.length === 1)
-        if (!allSectionsDone || !needsFullOverview) {
-          return checkpoint()
-        }
+        if (!current.complete || !needsFullOverview) return current
       }
-      const segments = buildCurrentSegments()
+      const segments = lastBatch?.segments ?? buildCurrentSegments()
       onProgress?.({ type: 'summarizing', kind: 'full' })
       const overviewPrompt = buildOverviewPrompt(prompts?.overview)
       const overviewPlanning = overviewPrompt + JSON.stringify(OVERVIEW_SCHEMA) + ' '.repeat(1024)
@@ -309,7 +299,7 @@ export async function analyzeFileWithOllama({
         const results: FileOverview[] = []
         for (let i = 0; i < groups.length; i++) {
           const userContent = `【文件】${relPath}\n【已完成精读的证据${groups.length > 1 ? `，分组 ${i + 1}/${groups.length}` : ''}】\n${groups[i].join('\n')}`
-          const result = await callOllama({
+          const result = await requestOllamaJson({
             baseUrl, model, signal, prompt: overviewPrompt, userContent,
             numPredict: 1536, fixedNumCtx: ANALYSIS_PROFILE.numCtx,
             schema: OVERVIEW_SCHEMA, onUsage: addUsage,
@@ -324,9 +314,7 @@ export async function analyzeFileWithOllama({
         }))
       }
       if (!fileOverview) throw new Error(`${relPath}：概览证据过多，分层汇总未收敛`)
-      const annotation = await checkpoint({ ...fileOverview, overviewKind: 'full' })
-      onProgress?.({ type: 'overview', ...fileOverview, annotation, segments, totalBatches: batchPayloads.length })
-      return annotation
+      return checkpoint({ ...fileOverview, overviewKind: 'full' })
     },
     {
       signal,

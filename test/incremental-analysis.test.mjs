@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { runModelTask } from '../server/llm/model-tasks.ts'
 import { analyzeFileWithOllama } from '../server/analysis/file-pipeline.ts'
 import { buildQuickGuideContext, estimateTokens } from '../server/analysis/context.ts'
 import { buildFileSkeleton, chunkSourceIntoBlocks } from '../server/code/chunker.ts'
@@ -47,7 +48,7 @@ test('section analysis touches only its target and retains the guide and complet
   const target = guide.segments[5]
   calls.length = 0
   const first = await analyzeFileWithOllama({ relPath: 'large.ts', content: source, model: 'test',
-    mode: 'section', targetStartLine: target.startLine, seed: guide })
+    mode: 'section', targetStartLine: target.startLine, loadCheckpoint: () => guide })
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0].ids, [6])
   assert.equal(first.summary, guide.summary)
@@ -56,13 +57,13 @@ test('section analysis touches only its target and retains the guide and complet
   assert.equal(first.segments.filter((segment) => segment.pending).length, 13)
   calls.length = 0
   const next = await analyzeFileWithOllama({ relPath: 'large.ts', content: source, model: 'test',
-    mode: 'section', targetStartLine: guide.segments[9].startLine, seed: first })
+    mode: 'section', targetStartLine: guide.segments[9].startLine, loadCheckpoint: () => first })
   assert.deepEqual(calls[0].ids, [10])
   assert.equal(next.completedCount, 2)
   assert.deepEqual(next.segments[5], first.segments[5])
   calls.length = 0
   await analyzeFileWithOllama({ relPath: 'large.ts', content: source, model: 'test',
-    mode: 'section', targetStartLine: target.startLine, seed: next })
+    mode: 'section', targetStartLine: target.startLine, loadCheckpoint: () => next })
   assert.equal(calls.length, 0, 'completed sections are reused')
 })
 
@@ -80,7 +81,7 @@ test('batch checkpoints survive cancellation and a full resume skips completed I
   const completed = new Set(visited)
   visited.length = 0
   const result = await analyzeFileWithOllama({ relPath: 'large.ts', content: source, model: 'test',
-    mode: 'full', seed: saved, onCheckpoint: (value) => { saved = structuredClone(value) } })
+    mode: 'full', loadCheckpoint: () => saved, onCheckpoint: (value) => { saved = structuredClone(value) } })
   assert.ok(visited.every((id) => !completed.has(id)))
   assert.equal(visited.length + completed.size, 14)
   assert.equal(result.complete, true)
@@ -192,7 +193,7 @@ test('completing the last section synthesizes full overview, and force works per
   calls.length = 0
   const s2 = await analyzeFileWithOllama({
     relPath: 'screen.ts', content: smallSource, model: 'test',
-    mode: 'section', targetStartLine: skeleton.segments[1].startLine, seed: s1,
+    mode: 'section', targetStartLine: skeleton.segments[1].startLine, loadCheckpoint: () => s1,
   })
   assert.equal(s2.complete, true)
   assert.equal(s2.overviewKind, 'full')
@@ -202,7 +203,7 @@ test('completing the last section synthesizes full overview, and force works per
   calls.length = 0
   const forcedSection = await analyzeFileWithOllama({
     relPath: 'screen.ts', content: smallSource, model: 'test',
-    mode: 'section', force: true, targetStartLine: skeleton.segments[0].startLine, seed: s2,
+    mode: 'section', force: true, targetStartLine: skeleton.segments[0].startLine, loadCheckpoint: () => s2,
   })
   assert.equal(calls.length, 1, 'force on single section re-runs only that section')
   assert.equal(forcedSection.complete, true)
@@ -211,7 +212,41 @@ test('completing the last section synthesizes full overview, and force works per
   calls.length = 0
   await analyzeFileWithOllama({
     relPath: 'screen.ts', content: smallSource, model: 'test',
-    mode: 'full', force: true, seed: forcedSection,
+    mode: 'full', force: true, loadCheckpoint: () => forcedSection,
   })
   assert.ok(calls.some((c) => Array.isArray(c.ids) && c.ids.length === 2), 'full force re-runs all blocks')
+})
+
+test('guide evidence depends on declaration structure even when business names change', () => {
+  const examples = ['run', 'initialize', 'handleInput', 'plain'].map(name => [
+    'function first() {}', 'export function second() {}', 'function third() {}', 'function ' + name + '() {}',
+  ])
+  const commented = ['function first() {}', '/** public surface */', 'export default function second() {}']
+  const guide = buildQuickGuideContext('commented.ts', chunkSourceIntoBlocks(commented, 'commented.ts'), '导览')
+  assert.equal(guide.evidence[0].symbol, 'second')
+  for (const lines of examples) {
+    const guide = buildQuickGuideContext('sample.ts', chunkSourceIntoBlocks(lines, 'sample.ts'), '导览')
+    assert.deepEqual(guide.evidence.map(item => item.startLine), [2, 1, 3])
+  }
+})
+
+test('an invalidated checkpoint cannot restore stale segments while a request is queued', async t => {
+  const calls = []
+  mockModel(t, call => calls.push(call))
+  const options = { relPath: 'entry.ts', content: source, model: 'test', mode: 'section', targetStartLine: 1 }
+  let saved = await analyzeFileWithOllama(options)
+  assert.equal(saved.completedCount, 1)
+  calls.length = 0
+  let release
+  const blocker = runModelTask(() => new Promise(resolve => { release = resolve }))
+  const result = await analyzeFileWithOllama({
+    ...options, loadCheckpoint: () => saved,
+    onProgress(event) {
+      if (event.type === 'queued') { saved = null; release() }
+    },
+  })
+  await blocker
+  assert.equal(saved, null)
+  assert.equal(result.completedCount, 1)
+  assert.deepEqual(calls.map(c => c.ids), [[1]])
 })

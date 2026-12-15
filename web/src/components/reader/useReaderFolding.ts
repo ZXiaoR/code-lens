@@ -69,11 +69,9 @@ export function useReaderFolding(file: FileResponse | null, lines: string[], bas
   const isAllFolded =
     topLevelFoldStarts.length > 0 && topLevelFoldStarts.every((ln) => foldedLines.has(ln))
 
-  const toggleFoldAll = () => {
-    if (topLevelFoldStarts.length === 0) return
-    if (isAllFolded) setFoldedLines(new Set())
-    else setFoldedLines(new Set(topLevelFoldStarts))
-  }
+  const toggleFoldAll = useCallback(() => {
+    setFoldedLines(prev => topLevelFoldStarts.every(ln => prev.has(ln)) ? new Set() : new Set(topLevelFoldStarts))
+  }, [topLevelFoldStarts])
 
-  return { foldedLines, setFoldedLines, foldRanges, visibleLineSet, topLevelFoldStarts, unfoldRange, toggleLineFold, canFoldAny, isAllFolded, toggleFoldAll }
+  return { foldedLines, foldRanges, visibleLineSet, unfoldRange, toggleLineFold, canFoldAny, isAllFolded, toggleFoldAll }
 }

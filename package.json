@@ -26,8 +26,20 @@
     "clean:server": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "dependencies": {
+    "@lumis-sh/wasm-bash": "0.26.8",
+    "@lumis-sh/wasm-css": "0.26.6",
+    "@lumis-sh/wasm-dockerfile": "0.26.5",
+    "@lumis-sh/wasm-javascript": "0.26.6",
+    "@lumis-sh/wasm-lua": "0.26.5",
+    "@lumis-sh/wasm-scss": "0.26.4",
+    "@lumis-sh/wasm-sql": "0.26.8",
+    "@lumis-sh/wasm-svelte": "0.26.5",
+    "@lumis-sh/wasm-tsx": "0.26.5",
+    "@lumis-sh/wasm-typescript": "0.26.5",
+    "@lumis-sh/wasm-xml": "0.26.6",
+    "@lumis-sh/wasm-yaml": "0.26.5",
     "tree-sitter-wasms": "^0.1.13",
-    "web-tree-sitter": "^0.20.8"
+    "web-tree-sitter": "0.25.10"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

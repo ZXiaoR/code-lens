@@ -13,9 +13,13 @@ test('file analysis service honors cancellation before reading or validating a r
 })
 
 for (const [scenario, description] of [
-  ['validation', 'ordinary and SSE analysis share validation status, errors and generation failure messages'],
-  ['cache', 'ordinary and SSE analysis share defaults, all reading modes, force, cache and usage accounting'],
-  ['resume', 'persisted service checkpoints resume through SSE and are reusable by ordinary analysis'],
+  ['validation', 'SSE analysis handles validation status, errors and generation failure messages'],
+  ['cache', 'SSE analysis handles defaults, all reading modes, force, cache and usage accounting'],
+  ['isolation', 'identical sources retain independent checkpoints across paths, repositories and cache variants'],
+  ['legacy', 'legacy annotations require matching ownership and invalid or missing data never marks a path'],
+  ['segmentation', 'file skeleton and section prompts share boundaries and invalidate previous local-only annotations'],
+  ['resolution', 'cached sections recheck missing re-export targets and extension priority changes'],
+  ['resume', 'persisted service checkpoints resume through SSE and remain reusable on subsequent requests'],
   ['snapshot', 'prepared analysis retains its repository, source and prompt snapshot across repository changes'],
 ]) {
   test(description, { timeout: 25000 }, () => {

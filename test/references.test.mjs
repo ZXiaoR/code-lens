@@ -4,8 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { buildRepoIndex } from '../server/code/repo-index.ts'
-import { buildReferenceGraph } from '../server/code/references/graph.ts'
-import { scanRepoStatic } from '../server/code/repo-scan.ts'
+import { scanReferences } from '../server/code/references/graph.ts'
 
 function fixture(t, files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'code-lens-refs-'))
@@ -16,9 +15,22 @@ function fixture(t, files) {
     fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content))
   }
   const index = buildRepoIndex(root)
-  const graph = buildReferenceGraph(index)
+  const edges = []
+  const stats = { fileEdges: 0, packageEdges: 0, unmatched: 0 }
+  scanReferences(index, [], (from, { kind, line }, result) => {
+    if (!result) { stats.unmatched++; return }
+    const { path: to, target } = result
+    let edge = edges.find(item => item.from === from && item.to === to)
+    if (!edge) {
+      stats[target + 'Edges']++
+      edge = { from, to, target, evidence: [] }
+      edges.push(edge)
+    }
+    edge.evidence.push({ kind, line })
+  })
+  const graph = { edges, stats }
   const targets = from => graph.edges.filter(e => e.from === from).map(e => e.to).sort()
-  return { index, graph, targets }
+  return { graph, targets }
 }
 
 test('TS extends arrays use the last paths table, final baseUrl and declaration-relative paths', t => {
@@ -42,7 +54,7 @@ test('TS extends arrays use the last paths table, final baseUrl and declaration-
 })
 
 test('TS scoped aliases, JSONC inheritance, ESM and CJS retain line evidence without counting duplicate file pairs', t => {
-  const { graph, targets, index } = fixture(t, {
+  const { graph, targets } = fixture(t, {
     'tsconfig.base.json': '{ // config\n"compilerOptions": {"baseUrl":".","paths":{"@/*":["missing/*","lib/*"],"@/ui/*":["ui/*"],},},}',
     'client/tsconfig.json': { extends: '../tsconfig.base' },
     'client/app.ts': [
@@ -65,13 +77,12 @@ test('TS scoped aliases, JSONC inheritance, ESM and CJS retain line evidence wit
     [['type_import', 3], ['re_export', 4], ['require', 6]])
   assert.equal(graph.edges.find(e => e.to === 'ui/view.tsx').evidence[0].kind, 'dynamic_import')
   assert.deepEqual(targets('server/main.cts'), ['lib/a.cts'])
-  const info = scanRepoStatic(index)
-  assert.equal(info.moduleEdges.find(e => e.from === 'client' && e.to === 'lib').count, 1)
-  assert.ok(info.staticDiagram.edges.some(e => e.dashed && e.label.includes('类型引用')))
+  assert.equal(graph.edges.filter(e => e.from === 'client/app.ts' && e.to === 'lib/a.ts').length, 1)
+  assert.deepEqual(graph.edges.find(e => e.from === 'server/main.cts').evidence.map(e => e.kind), ['type_import'])
 })
 
 test('workspace exports, package-only targets and declarations stay distinct, duplicate names are not guessed', t => {
-  const { graph, index, targets } = fixture(t, {
+  const { graph, targets } = fixture(t, {
     'packages/cli/package.json': { name: 'cli', dependencies: { '@app/unused': '*', '@app/core': '*' } },
     'packages/cli/main.ts': ['import "@app/core"', 'export * from "@app/core/api/foo"', 'import "@app/build"', 'import "dup"', 'import "@app/core/private"'].join('\n'),
     'packages/core/package.json': { name: '@app/core', exports: { '.': { import: './src/index.ts' }, './api/*': './src/*.js' } },
@@ -84,25 +95,20 @@ test('workspace exports, package-only targets and declarations stay distinct, du
   })
   assert.deepEqual(targets('packages/cli/main.ts'), ['packages/building','packages/core/src/foo.ts','packages/core/src/index.ts'])
   assert.deepEqual(graph.stats, { fileEdges: 2, packageEdges: 1, unmatched: 2 })
-  const info = scanRepoStatic(index)
-  assert.equal(info.moduleEdges.find(e => e.to === 'packages/core').count, 2)
-  assert.ok(info.subPackages.find(p => p.dir === 'packages/cli').internalDeps.includes('packages/unused'))
-  assert.equal(info.staticDiagram.edges.length, 2)
-  assert.ok(!info.moduleEdges.some(e => e.to === 'packages/unused'))
+  assert.ok(!graph.edges.some(e => e.to.startsWith('packages/unused')))
 })
 
 test('Go resolves grouped and aliased imports by module boundary, never to an arbitrary file', t => {
-  const { graph, index } = fixture(t, {
+  const { graph } = fixture(t, {
     'go.mod': 'module example.org/app\n',
     'cmd/main.go': 'package main\nimport (\n f "example.org/app/core"\n _ "example.org/app/nested"\n "fmt"\n)\n',
     'core/a.go': 'package core', 'core/b.go': 'package core',
     'nested/go.mod': 'module example.org/another', 'nested/start.go': 'package nested',
   })
   assert.deepEqual(graph.edges, [{ from: 'cmd/main.go', to: 'core', target: 'package',
-    evidence: [{ kind: 'import', line: 3, spec: 'example.org/app/core' }] }])
-  const info = scanRepoStatic(index)
-  assert.equal(info.topHubs.length, 0)
-  assert.equal(info.moduleEdges[0].to, 'core')
+    evidence: [{ kind: 'import', line: 3 }] }])
+  assert.equal(graph.stats.packageEdges, 1)
+  assert.equal(graph.stats.fileEdges, 0)
 })
 
 test('Python resolves src layouts, submodules, relative and multiline imports and explicitly imported test-like names, skipping strings', t => {
@@ -157,8 +163,8 @@ test('Java and Kotlin explicit imports use unique declared names across source r
   assert.equal(graph.stats.unmatched, 2)
 })
 
-test('the full graph keeps examples but only application sources influence the diagram and evidence samples', t => {
-  const { graph, index } = fixture(t, {
+test('import resolution includes example directories and type-only imports', t => {
+  const { graph } = fixture(t, {
     'client/examples/main.ts': 'import "../../demo-target/start"',
     'client/a.ts': 'import type { Note } from "../core/note"',
     'client/b.ts': 'import type { Note } from "../core/note"',
@@ -168,13 +174,6 @@ test('the full graph keeps examples but only application sources influence the d
     'demo-target/start.ts': '',
   })
   assert.equal(graph.stats.fileEdges, 5)
-  const info = scanRepoStatic(index)
-  assert.equal(info.moduleEdges.length, 1)
-  assert.equal(info.moduleEdges[0].count, 4)
-  assert.equal(info.moduleEdges[0].examples.length, 3)
-  assert.equal(info.moduleEdges[0].examples[0].from, 'client/d.ts')
-  assert.equal(info.staticDiagram.edges[0].dashed, false)
-  assert.ok(!info.entrypoints.some(e => e.path.startsWith('client/examples')))
 })
 
 test('project references select the source config by include, exclude and explicit files, without leaking aliases', t => {
@@ -221,8 +220,8 @@ test('tsx imports require a local helper binding and the current module URL', t 
   assert.deepEqual(targets('bin/custom.mjs'), [])
 })
 
-test('example ranking uses aliased constructor hints without treating names as extra references', t => {
-  const { index } = fixture(t, {
+test('aliased constructor imports retain the original import site without extra file edges', t => {
+  const { graph } = fixture(t, {
     'ui/package.json': { name: 'ui' },
     'client/package.json': { name: 'client' },
     'client/scripts/build.ts': 'import { Component } from "../../ui"\nnew Component()',
@@ -230,11 +229,10 @@ test('example ranking uses aliased constructor hints without treating names as e
     'client/z.ts': 'import { type Props, Component as View } from "../ui"\nnew View()',
     'ui/index.ts': 'export class Component {}\nexport interface Props {}\nexport function color() {}',
   })
-  const info = scanRepoStatic(index)
-  assert.equal(info.moduleEdges.length, 1)
-  assert.equal(info.moduleEdges[0].count, 3)
-  assert.deepEqual(info.moduleEdges[0].examples.map(s => s.from), ['client/z.ts', 'client/a.ts', 'client/scripts/build.ts'])
-  assert.deepEqual(info.referenceContext[0][0], ['Component'])
+  assert.equal(graph.edges.length, 3)
+  const edge = graph.edges.find(e => e.from === 'client/z.ts')
+  assert.equal(edge.to, 'ui/index.ts')
+  assert.deepEqual(edge.evidence, [{ kind: 'import', line: 1 }])
 })
 
 test('tsx loader aliases resolve only after a real value binding in the same scope', t => {

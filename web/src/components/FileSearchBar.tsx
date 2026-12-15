@@ -87,18 +87,19 @@ export function FileSearchBar({
   }, [query, matchCase])
 
   const filteredSymbols = useMemo(() => {
+    if (!open || !showSymbols) return []
     if (!symbolFilter) return symbols
     return symbols.filter((s) =>
       (matchCase ? s.name : s.name.toLowerCase()).includes(symbolFilter),
     )
-  }, [symbols, symbolFilter, matchCase])
+  }, [open, showSymbols, symbols, symbolFilter, matchCase])
 
   useEffect(() => {
     setSymbolIdx(0)
   }, [symbolFilter, showSymbols])
 
   const occurrences = useMemo<Occurrence[]>(() => {
-    if (isAtSymbolMode || query.length === 0) return []
+    if (!open || isAtSymbolMode || query.length === 0) return []
     const needle = matchCase ? query : query.toLowerCase()
     const needleLen = needle.length
     if (needleLen === 0) return []
@@ -121,7 +122,7 @@ export function FileSearchBar({
       }
     }
     return out
-  }, [lines, query, matchCase, wholeWord, isAtSymbolMode])
+  }, [open, lines, query, matchCase, wholeWord, isAtSymbolMode])
 
   const emitMatchState = (activeIndex: number, list: Occurrence[]) => {
     if (list.length === 0) {
@@ -262,7 +263,7 @@ export function FileSearchBar({
         <button
           type="button"
           aria-pressed={wholeWord}
-          className={`find-opt-btn is-whole-word ${wholeWord ? 'is-active' : ''}`}
+          className={`find-opt-btn ${wholeWord ? 'is-active' : ''}`}
           title="全词匹配 (⌥W / Alt+W)"
           aria-label="全词匹配"
           onClick={() => {

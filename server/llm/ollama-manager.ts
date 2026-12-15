@@ -3,7 +3,7 @@ import { getOllamaBaseUrl } from './ollama-client.js'
 
 let managedOllama: ChildProcess | null = null
 
-export async function isOllamaUp() {
+async function isOllamaUp() {
   try {
     const res = await fetch(`${getOllamaBaseUrl()}/api/tags`, {
       signal: AbortSignal.timeout(1200),

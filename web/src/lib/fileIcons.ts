@@ -1,6 +1,6 @@
 export type FileIconKind = 'code' | 'config' | 'doc' | 'style' | 'data' | 'shell' | 'docker'
 
-export interface FileVisual {
+interface FileVisual {
   kind: FileIconKind
   color: string
   isConfig?: boolean

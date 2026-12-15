@@ -1,0 +1,27 @@
+.facts-line, .facts-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.facts-line { justify-content: space-between; }
+.facts-foot { color: var(--ink-3); font-size: 12px; margin-top: auto; }
+.facts-pager button { width: 28px; height: 26px; border: 1px solid #dbe2ec; border-radius: 5px; font-size: 18px; }
+.facts-pager button:enabled:hover { color: var(--brand); background: var(--brand-bg); }
+.facts-pager button:disabled { opacity: .5; cursor: default; }
+
+/* GitHub-style language composition bar */
+.facts-langs { display: flex; flex-direction: column; gap: 6px; }
+.facts-lang-bar {
+  display: flex;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #f1f5f9;
+  gap: 1.5px;
+}
+.facts-lang-bar > span { display: block; height: 100%; }
+.facts-lang-items { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; }
+.facts-lang-item { display: inline-flex; align-items: center; gap: 5px; }
+.facts-lang-item > i { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.facts-lang-item code { color: var(--ink); font-weight: 500; }
+.facts-lang-item b { color: var(--ink-3); font-weight: 400; }
+
+.facts-results { min-width: 0; }
+.facts-results .facts-foot { margin-top: 12px; }

@@ -162,7 +162,7 @@ export function RepoSwitcher({ rootDir, recentRepos, onSwitchRepo }: RepoSwitche
                   {dirData.parentDir && (
                     <button
                       type="button"
-                      className="repo-dir-row is-up"
+                      className="repo-dir-row"
                       onClick={() => void loadDir(dirData.parentDir!)}
                     >
                       <span>↑ ..</span>

@@ -114,7 +114,7 @@ test('file analysis reads source first, splits failed groups, and summarizes onl
   assert.equal(result.summary, '文件摘要')
   assert.equal(result.segments.length, 14)
   assert.ok(result.segments.every((segment) => segment.note.startsWith('说明')))
-  assert.ok(events.findIndex((event) => event.type === 'overview') > events.findLastIndex((event) => event.type === 'batch'))
+  assert.ok(events.findIndex((event) => event.type === 'summarizing') > events.findLastIndex((event) => event.type === 'batch'))
   assert.equal(result.usage.total, requests.length * 30)
   assert.equal(result.analysisVersion, 3)
 })

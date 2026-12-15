@@ -1,7 +1,11 @@
-import type { ParentGroup } from '../../shared/api.js'
+import type { EmbeddedLanguage, ParentGroup } from '../../shared/api.js'
 
-export type SourceScope = Omit<ParentGroup, 'partIndex' | 'partCount'>
+type SourceScope = Omit<ParentGroup, 'partIndex' | 'partCount'>
+export type LocalNote = 'import' | 'comment' | 'constant' | 'type' | 'reexport'
 export interface RawAtom {
+  localNote?: LocalNote
+  exportKind?: 'default' | 'named'
+  symbols?: string[]
   startLine: number
   endLine: number
   kind: string
@@ -9,12 +13,13 @@ export interface RawAtom {
   scope?: SourceScope | null
 }
 export interface AtomicUnit extends RawAtom {
-  unitId: number
+  referenceLines?: number[]
+  chars: number
   isThin: boolean
-  isHeavyCore: boolean
-  codeLineCount: number
 }
 export interface SourceBlock {
+  localNote?: LocalNote
+  exportKind?: 'default' | 'named'
   id: number
   startLine: number
   endLine: number
@@ -40,18 +45,21 @@ export interface AstReference {
   functionStart: number | null
   member: boolean
   receiver?: string | null
-  shadowed: boolean
+  bindingLine?: number
+  imported?: AstImport
 }
-export interface AstImport { local: string; imported: string; spec: string; declaration: string }
+interface AstImport { local: string; imported: string; spec: string; declaration: string }
 export interface AstContext {
   definitions: AstDefinition[]
   references: AstReference[]
-  imports: AstImport[]
+  exports?: { name: string; local: string; line: number; spec?: string }[]
   controlFlow: { line: number; depth: number }[]
 }
 export interface OutlineSymbol { name: string; line: number; kind: 'fn' | 'class' | 'type' }
 export interface AstAnalysis {
+  embeddedLanguages?: EmbeddedLanguage[]
   hasAst: boolean
+  hasErrors: boolean
   foldRanges: [number, number][]
   outline: OutlineSymbol[]
   rawAtoms: RawAtom[] | null

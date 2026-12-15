@@ -7,19 +7,16 @@ import path from 'node:path'
 import { runModelTask } from '../server/llm/model-tasks.ts'
 import { analyzeFileWithOllama } from '../server/analysis/file-pipeline.ts'
 import { askAboutBlockWithOllama } from '../server/analysis/block-question.ts'
-import { generateRepoAtlas } from '../server/analysis/repo-guide.ts'
 import { requestOllamaChat } from '../server/llm/ollama-client.ts'
 
 const askOptions = { relPath: 'main.ts', code: 'return 2', question: 'why', model: 'test', startLine: 1, endLine: 1 }
-const info = { repoName: 'fixture', totalCodeFiles: 1, stack: ['TypeScript'], modules: [],
-  entrypoints: [], topHubs: [], moduleEdges: [], allFileSet: new Set(['main.ts']) }
-const atlasAnswer = { tagline: '仓库导览', architectureFlow: '输入 → 输出', modules: [] }
+
 const reply = (content, extra = {}) => new Response(JSON.stringify({ message: { content },
   done_reason: 'stop', prompt_eval_count: 10, eval_count: 5, ...extra }))
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r }); return { promise, resolve } }
 
-test('all three task kinds share FIFO scheduling and hold the slot until the response body is consumed', async t => {
+test('file analysis and questions share FIFO scheduling and hold the slot until the response body is consumed', async t => {
   const pending = []
   const calls = []
   t.mock.method(globalThis, 'fetch', async (_, init) => {
@@ -28,18 +25,13 @@ test('all three task kinds share FIFO scheduling and hold the slot until the res
     return { ok: true, json: () => gate.promise }
   })
   const ask = askAboutBlockWithOllama(askOptions)
-  const atlas = generateRepoAtlas({ staticInfo: info, model: 'test' })
   const file = analyzeFileWithOllama({ relPath: 'main.ts', content: 'export const x = 1', model: 'test', mode: 'overview' })
   await tick()
   assert.equal(calls.length, 1)
   pending[0].resolve({ message: { content: '回答' } })
   await ask; await tick()
   assert.equal(calls.length, 2)
-  assert.match(calls[1].messages[0].content, /架构师/)
-  pending[1].resolve({ message: { content: JSON.stringify(atlasAnswer) } })
-  await atlas; await tick()
-  assert.equal(calls.length, 3)
-  pending[2].resolve({ message: { content: '{"summary":"导览","flow":"流程"}' } })
+  pending[1].resolve({ message: { content: '{"summary":"导览","flow":"流程"}' } })
   await file
 })
 
@@ -59,26 +51,9 @@ test('queued cancellation removes work; failure releases the queue; pre-aborted 
   assert.equal(ran, false)
 })
 
-test('repository guide retries malformed/truncated output with bounded attempts and counts all usage', async t => {
-  let calls = 0
-  t.mock.method(globalThis, 'fetch', async () => {
-    calls++
-    return reply(JSON.stringify(atlasAnswer), { done_reason: calls === 1 ? 'length' : 'stop' })
-  })
-  const atlas = await generateRepoAtlas({ staticInfo: info, model: 'test' })
-  assert.equal(calls, 2)
-  assert.equal(atlas.usage.total, 30)
-  t.mock.method(globalThis, 'fetch', async () => { calls++; return reply('broken') })
-  await assert.rejects(generateRepoAtlas({ staticInfo: info, model: 'test' }), /仓库导览.*模型 test/)
-  assert.equal(calls, 4)
-  t.mock.method(globalThis, 'fetch', async () => reply('ok'))
-  assert.equal((await askAboutBlockWithOllama(askOptions)).answer, 'ok')
-})
-
 test('all task kinds report HTTP/network errors once, preserve cancellation and release the queue', async t => {
   const tasks = [
     () => askAboutBlockWithOllama(askOptions),
-    () => generateRepoAtlas({ staticInfo: info, model: 'test' }),
     () => analyzeFileWithOllama({ relPath: 'main.ts', content: 'export const x = 1', model: 'test', mode: 'overview' }),
   ]
   for (const task of tasks) {

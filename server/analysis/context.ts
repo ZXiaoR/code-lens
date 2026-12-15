@@ -1,12 +1,11 @@
 import type { AnalysisContext, BatchPayload, DependencyDefinition } from './types.js'
 import type { AstContext, SourceBlock } from '../code/types.js'
-import type { DependencyFile, GuideEvidence } from '../../shared/api.js'
-import fs from 'node:fs'
-import path from 'node:path'
+import type { DependencyFile } from '../storage/cache.js'
+import type { GuideEvidence } from '../../shared/api.js'
 import crypto from 'node:crypto'
 import { analyzeSourceAstSync, warmAstForPath } from '../code/ast.js'
 import { formatNumberedBlock } from '../code/chunker.js'
-import { resolveSafePath, resolveSymbolTarget } from '../code/tree.js'
+import { dependencyReader } from '../code/references/dependencies.js'
 
 import { estimateTokens, ContextBudgetError, DEFAULT_CONTEXT_BUDGET } from '../llm/budget.js'
 export { estimateTokens, ContextBudgetError } from '../llm/budget.js'
@@ -24,70 +23,66 @@ const defKey = (def: DependencyDefinition) => `${def.path}:${def.startLine}:${de
 export async function prepareAnalysisContext({ rootDir, relPath, content, blocks, signal }: { rootDir?: string; relPath: string; content: string; blocks: SourceBlock[]; signal?: AbortSignal }): Promise<AnalysisContext> {
   await warmAstForPath(relPath)
   const ast = analyzeSourceAstSync(content, relPath)
-  const facts: AstContext = ast.context || { definitions: [], references: [], imports: [], controlFlow: [] }
+  const facts: AstContext = ast.context || { definitions: [], references: [], controlFlow: [] }
   const lines = content.split('\n')
   const dependencies: AnalysisContext['dependencies'] = new Map()
   const files = new Map<string, DependencyDefinition | null>()
-  const definitions = facts.definitions.map((def) => ({ ...def, path: relPath,
-    code: lines.slice(def.startLine - 1, def.endLine).join('\n') }))
-  const imports = new Map(facts.imports.map((item) => [item.local, item]))
   const manifest = new Map<string, DependencyFile>()
-  const unresolvedImports = new Set<string>()
+  const reader = rootDir ? dependencyReader(rootDir, (file, source) => manifest.set(file, { path: file, hash: hash(source) })) : undefined
+  const definitions = new Map<string, typeof facts.definitions>()
+  for (const def of facts.definitions) {
+    if (!definitions.has(def.name)) definitions.set(def.name, [])
+    definitions.get(def.name)!.push(def)
+  }
+  const refsByLine = new Map<number, typeof facts.references>()
+  for (const ref of facts.references) {
+    if (!refsByLine.has(ref.line)) refsByLine.set(ref.line, [])
+    refsByLine.get(ref.line)!.push(ref)
+  }
 
+  const branches = new Map<number, number[]>()
+  for (const item of facts.controlFlow) {
+    if (!branches.has(item.line)) branches.set(item.line, [])
+    branches.get(item.line)!.push(item.depth)
+  }
+  const complexity: AnalysisContext['complexity'] = new Map()
   for (const block of blocks) {
     signal?.throwIfAborted()
+    const stats = { branches: 0, depth: 0 }
+    complexity.set(block.id, stats)
     const found = new Map<string, DependencyDefinition>()
     const unresolved = new Set<string>()
-    const refs = facts.references.filter((ref) => ref.line >= block.startLine && ref.line <= block.endLine)
-    for (const ref of refs) {
-      if (ref.shadowed) continue
-      const candidates = definitions.filter((def) => def.name === ref.name &&
-        (ref.member ? ['this', 'self'].includes(ref.receiver || '') && def.owner === ref.owner && ref.owner : !def.owner) &&
-        (!def.functionStart || def.functionStart === ref.functionStart))
-      // Resolve the nearest lexical binding before a top-level binding.
-      const local = candidates.filter((def) => def.functionStart === ref.functionStart && def.functionStart)
-      const selected = local.length ? local : candidates.filter((def) => !def.functionStart)
-      if (selected.length === 1) {
-        const def = selected[0]
-        if (def.startLine < block.startLine || def.endLine > block.endLine) found.set(defKey(def), def)
-        continue
+    for (let line = block.startLine; line <= block.endLine; line++) {
+      for (const depth of branches.get(line) ?? []) {
+        stats.branches++
+        stats.depth = Math.max(stats.depth, depth)
       }
-      const namespace = ref.member && ref.receiver ? imports.get(ref.receiver) : undefined
-      const imported = namespace?.imported === '*'
-        ? { ...namespace, imported: ref.name, local: `${ref.receiver}.${ref.name}` }
-        : !ref.member ? imports.get(ref.name) : null
-      if (imported?.imported === '*' && !ref.member) continue
-      if (!rootDir || !imported) continue
-      const key = `${imported.spec}:${imported.imported}`
-      if (!files.has(key)) {
-        let result: DependencyDefinition | null = null
-        try {
-          const traversed: DependencyFile[] = []
-          const target = resolveSymbolTarget(rootDir, relPath, imported.spec, imported.imported,
-            { onRead: (file) => traversed.push({ path: file.path, hash: hash(file.content) }) })
-          if (!target && /^(\.|@\/|~\/)/.test(imported.spec)) unresolvedImports.add(imported.spec)
-          for (const file of traversed) manifest.set(file.path, file)
-          const full = target && resolveSafePath(rootDir, target.path)
-          const realRoot = fs.realpathSync(rootDir)
-          const real = full && fs.realpathSync(full)
-          if (real && real.startsWith(realRoot + path.sep) && fs.statSync(real).size <= 256 * 1024) {
-            const source = fs.readFileSync(real, 'utf8')
-            await warmAstForPath(target.path)
-            const targetAst = analyzeSourceAstSync(source, target.path)
-            const defs = targetAst.context?.definitions.filter((def) => def.name === target.symbol && !def.owner && !def.functionStart) || []
-            if (defs.length === 1) {
-              const def = defs[0]
-              result = { ...def, path: target.path, code: source.split('\n').slice(def.startLine - 1, def.endLine).join('\n') }
-              manifest.set(target.path, { path: target.path, hash: hash(source) })
+      for (const ref of refsByLine.get(line) ?? []) {
+        const imported = ref.imported
+        if (!imported) {
+          const candidates = (definitions.get(ref.name) ?? []).filter(def => ref.bindingLine
+            ? def.startLine === ref.bindingLine
+            : (ref.member ? ['this', 'self'].includes(ref.receiver || '') && def.owner === ref.owner && ref.owner : !def.owner)
+              && (!def.functionStart || def.functionStart === ref.functionStart))
+          if (candidates.length === 1) {
+            const def = candidates[0]
+            if (def.startLine < block.startLine || def.endLine > block.endLine) {
+              const key = relPath + ':' + def.startLine + ':' + def.endLine
+              if (!found.has(key)) found.set(key, { ...def, path: relPath, candidate: !ref.bindingLine, code: lines.slice(def.startLine - 1, def.endLine).join('\n') })
             }
           }
-        } catch { /* Unresolvable imports remain explicitly unknown. */ }
-        files.set(key, result)
-      }
-      const def = files.get(key)
-      if (def) found.set(defKey(def), { ...def, via: imported.local, importSource: imported.declaration })
-      else {
-        unresolved.add(`${imported.local} ← ${imported.spec}`)
+          continue
+        }
+        if (!reader) continue
+        const key = JSON.stringify([imported.spec, imported.imported])
+        if (!files.has(key)) {
+          try {
+            files.set(key, reader.lookup(relPath, imported.spec, imported.imported) ?? null)
+          } catch { files.set(key, null) }
+        }
+        const def = files.get(key)
+        if (def) found.set(defKey(def), { ...def, via: imported.local, importSource: imported.declaration })
+        else unresolved.add(imported.local + ' ← ' + imported.spec)
       }
     }
     // Split method/function chapters need their enclosing declaration and class
@@ -97,12 +92,10 @@ export async function prepareAnalysisContext({ rootDir, relPath, content, blocks
       Math.min(parent.startLine + 1, parent.endLine)).join('\n') : ''
     dependencies.set(block.id, { definitions: [...found.values()], unresolved: [...unresolved], enclosure })
   }
-  return { relPath, content, blocks, dependencies, manifest: [...manifest.values()],
-    unresolvedImports: [...unresolvedImports], hasAst: ast.hasAst,
-    complexity: new Map(blocks.map((block) => {
-      const branches = (facts.controlFlow || []).filter((item) => item.line >= block.startLine && item.line <= block.endLine)
-      return [block.id, { branches: branches.length, depth: Math.max(0, ...branches.map((item) => item.depth)) }]
-    })),
+  const resolutions = reader ? [...reader.resolutions.values()] : []
+  return { relPath, content, dependencies, manifest: [...manifest.values()], resolutions,
+    unresolvedImports: resolutions.filter(item => item.from === relPath && !item.target && item.spec.startsWith('.')).map(item => item.spec),
+    complexity,
   }
 }
 
@@ -126,9 +119,9 @@ export function buildSourceContext(bundle: AnalysisContext, batch: SourceBlock[]
     numCtx - profile.maxOutputTokens - profile.safetyTokens))
   let userContent = required
   let mode = 'dependencies'
-  const full = `【文件】${bundle.relPath}\n【全文件完整源码】\n${numbered(bundle.content, 1)}`
+  const full = bundle.content.length > 3 * inputLimit ? null : `【文件】${bundle.relPath}\n【全文件完整源码】\n${numbered(bundle.content, 1)}`
   const omitted: string[] = []
-  if (overhead + estimateTokens(full + suffix) <= inputLimit) {
+  if (full && overhead + estimateTokens(full + suffix) <= inputLimit) {
     userContent = full
     mode = 'full-file'
   }
@@ -156,12 +149,11 @@ export function buildSourceContext(bundle: AnalysisContext, batch: SourceBlock[]
   for (const code of enclosures) {
     if (mode !== 'full-file') addOptional(`\n\n【外层声明开头，仅用于定位】\n${code}`)
   }
-  const included: string[] = []
   for (const def of [...defs.values()].sort((a, b) => estimateTokens(a.code) - estimateTokens(b.code))) {
     const title = `${def.path}:L${def.startLine}-L${def.endLine} ${def.name}${def.via && def.via !== def.name ? `（本地名 ${def.via}）` : ''}`
     const binding = def.via ? `已解析绑定：目标源码中的 ${def.via} 对应 ${def.path} 的 ${def.name}，其实际实现如下。\n${def.importSource || ''}\n` : ''
-    if (addOptional(`\n\n【直接引用的定义 ${title}】\n${binding}${numbered(def.code, def.startLine)}`)) included.push(title)
-    else omitted.push(title)
+    const label = def.candidate ? '同名候选，未确认绑定，不能推断调用关系' : '直接引用的定义'
+    if (!addOptional(`\n\n【${label} ${title}】\n${binding}${numbered(def.code, def.startLine)}`)) omitted.push(title)
   }
   const missing = [...omitted, ...unresolved]
   if (missing.length) {
@@ -170,8 +162,7 @@ export function buildSourceContext(bundle: AnalysisContext, batch: SourceBlock[]
     if (overhead + estimateTokens(userContent + notice + suffix) <= numCtx - profile.maxOutputTokens - profile.safetyTokens) userContent += notice
   }
   userContent += `\n\n${suffix}`
-  return { batch, userContent, numCtx, mode, included, omitted: missing,
-    estimatedInputTokens: overhead + estimateTokens(userContent) }
+  return { batch, userContent, numCtx }
 }
 
 export function planAnalysisBatches(bundle: AnalysisContext, llmBlocks: SourceBlock[], system: string, profile = ANALYSIS_PROFILE): BatchPayload[] {
@@ -234,25 +225,20 @@ export function buildQuickGuideContext(relPath: string, blocks: SourceBlock[], p
   // complete implementations so the guide has behavioral evidence as well.
   const scopeNames = [...new Set(blocks.map((b) => b.parentGroup?.symbol).filter(Boolean))]
   lines.push(`【主要作用域】${scopeNames.slice(0, 30).join('、') || '顶层声明'}`)
-  const ranked = blocks.filter((b) => b.kind !== 'import').map((block, index) => {
-    const trimmed = block.code.trimStart()
-    const isDefaultExport = /^export\s+default\b/.test(trimmed)
-    const isExported = isDefaultExport || /^export\b/.test(trimmed)
-    const sym = block.symbol || ''
-    let score = 0
-    if (/^(main|run|start)$/i.test(sym)) score += 100
-    else if (/^(constructor|init|initialize)$/i.test(sym)) score += 80
-    else if (/^(handle|create|start|init|render|process|execute|analyze|build)/i.test(sym)) score += 20
-    if (isDefaultExport) score += 45
-    else if (isExported) score += 25
-    if (block.kind === 'major') score += 15
-    return { block, index, score }
-  }).sort((a, b) => b.score - a.score || a.index - b.index)
+  // Use syntax facts only. Preserve source order within each category.
+  const priority = (block: SourceBlock) => {
+    if (block.localNote) return 4
+    if (block.exportKind === 'default') return 0
+    if (block.exportKind === 'named') return 1
+    return block.kind === 'major' ? 2 : 3
+  }
+  const ranked = blocks.filter(block => block.kind !== 'import').sort((a, b) => priority(a) - priority(b))
   let sourceTokens = 0
   const evidence: SourceBlock[] = []
-  for (const { block } of ranked) {
+  for (const block of ranked) {
+    if (evidence.length >= 3) break
     const size = estimateTokens(block.code)
-    if (size > 2500 || sourceTokens + size > 2500 || evidence.length >= 3) continue
+    if (size > 2500 || sourceTokens + size > 2500) continue
     evidence.push(block)
     sourceTokens += size
   }
@@ -272,5 +258,5 @@ export function buildQuickGuideContext(relPath: string, blocks: SourceBlock[], p
   }
   const userContent = lines.join('\n\n')
   if (estimateTokens(prompt + userContent) + 512 > limit) throw new ContextBudgetError('导览提示词超过预算，请精简自定义概览提示词')
-  return { userContent, evidence: included, estimatedInputTokens: estimateTokens(prompt + userContent) + 512 }
+  return { userContent, evidence: included }
 }

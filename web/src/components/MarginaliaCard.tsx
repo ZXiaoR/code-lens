@@ -6,7 +6,6 @@ import type { CodeSegment } from '../types'
 export interface QaItem {
   question: string
   answer: string
-  elapsedMs?: number
   error?: boolean
 }
 
@@ -89,7 +88,7 @@ export function MarginaliaCard({
     return (
       <div
         ref={(el) => registerCardEl(segKey, el)}
-        className={`rail-card-item is-trivial-item ${isLinkedActive ? 'is-hovered' : ''}`}
+        className={`rail-card-item ${isLinkedActive ? 'is-hovered' : ''}`}
         style={cardVars}
         onMouseEnter={() => onHoverCard(segKey)}
         onMouseLeave={() => onHoverCard(null)}

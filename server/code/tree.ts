@@ -17,8 +17,17 @@ const BINARY_EXTS = new Set([
 
 export function resolveSafePath(rootDir, relPath) {
   const full = path.resolve(rootDir, relPath)
-  if (!full.startsWith(rootDir + path.sep) && full !== rootDir) {
-    return null
+  const relative = path.relative(rootDir, full)
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null
+  // Keep file reads consistent with the directory index, including parents.
+  let current = rootDir
+  for (const part of relative.split(path.sep)) {
+    current = path.join(current, part)
+    try {
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false })
+      if (!stat) break
+      if (stat.isSymbolicLink()) return null
+    } catch { return null }
   }
   return full
 }
@@ -286,7 +295,7 @@ function findGoSymbolInDir(rootDir, pkgDir, symbol, excludeFull: string | null =
   return null
 }
 
-export function resolveSymbolTarget(rootDir: string, fromRelPath: string, spec: string, symbol: string, { onRead }: { onRead?: (file: { path: string; content: string }) => void } = {}) {
+export function resolveSymbolTarget(rootDir: string, fromRelPath: string, spec: string, symbol: string) {
   const fromFull = resolveSafePath(rootDir, fromRelPath)
   if (!fromFull) return null
 
@@ -340,7 +349,6 @@ export function resolveSymbolTarget(rootDir: string, fromRelPath: string, spec: 
       const st = fs.statSync(full)
       if (!st.isFile() || st.size > 256 * 1024) return null
       content = fs.readFileSync(full, 'utf-8')
-      onRead?.({ path: relPath, content })
     } catch {
       return null
     }
