@@ -1,6 +1,6 @@
-import type { ApiResponseMap, AnalyzeStreamEvent, ApiError } from '../../shared/api.js'
+import type { ApiResponseMap, AnalyzeStreamEvent, BatchDeltaEvent, ApiError } from '../../shared/api.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { FileAnalysisError, listCachedPaths, prepareFileAnalysis, readAnalysisSource, readFileCheckpoint } from '../analysis/file-service.js'
+import { FileAnalysisError, listCachedPaths, prepareFileAnalysis, readFileCheckpoint, readSourceSnapshot } from '../analysis/file-service.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,6 +13,7 @@ import {
   readRecentRepos,
   readUsageSummary,
   recordRecentRepo,
+  repositoryKey,
 } from '../storage/cache.js'
 import {
   DEFAULT_PROMPTS,
@@ -25,7 +26,6 @@ import { askAboutBlockWithOllama } from '../analysis/block-question.js'
 import { inspectOllamaStatus } from '../llm/ollama-client.js'
 import {
   resolveImportTarget,
-  resolveSafePath,
   resolveSymbolTarget,
   scanTree,
 } from '../code/tree.js'
@@ -44,7 +44,7 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024
 
 function sendJson<T = unknown>(res: ServerResponse, status: number, obj: T) {
   if (res.destroyed || res.writableEnded) return
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
   res.end(JSON.stringify(obj))
 }
 
@@ -55,27 +55,27 @@ function streamEvents(res: ServerResponse) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   })
-  return (payload: AnalyzeStreamEvent) => {
+  return (payload: AnalyzeStreamEvent | BatchDeltaEvent) => {
     if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(payload)}\n\n`)
   }
 }
 
 function readBody(req: IncomingMessage): Promise<Record<string, any>> {
   return new Promise((resolve, reject) => {
-    let raw = ''
+    const chunks: Buffer[] = []
     let bytes = 0
-    req.on('data', (c) => {
+    req.on('data', (c: Buffer) => {
       bytes += c.length
       if (bytes > MAX_BODY_BYTES) {
         req.destroy()
         reject(new Error('Request payload too large (>2MB)'))
         return
       }
-      raw += c.toString()
+      chunks.push(c)
     })
     req.on('end', () => {
       try {
-        resolve(raw ? JSON.parse(raw) : {})
+        resolve(bytes ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {})
       } catch (e) {
         reject(e)
       }
@@ -137,6 +137,10 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
     const signal = controller.signal
 
     try {
+      const expectedRepo = url.searchParams.get('repoKey')
+      if (req.method === 'GET' && url.pathname.startsWith('/api/') && expectedRepo !== null && expectedRepo !== repositoryKey(rootDir)) {
+        return sendJson<ApiError>(res, 409, { error: '当前项目已切换，请刷新页面后重试' })
+      }
       if (req.method === 'POST' && url.pathname === '/api/cache/clear') {
         if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
           return sendJson<ApiError>(res, 415, { error: '请使用 JSON 请求清理缓存' })
@@ -153,10 +157,12 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         return sendJson<ApiResponseMap['/api/cache/clear']>(res, 200, { removed })
       }
       if (req.method === 'GET' && url.pathname === '/api/meta') {
+        const repoRoot = rootDir
         const ollama = await inspectOllamaStatus(defaultModel)
         return sendJson<ApiResponseMap['/api/meta']>(res, 200, {
-          rootDir,
-          repoName: path.basename(rootDir),
+          rootDir: repoRoot,
+          repoKey: repositoryKey(repoRoot),
+          repoName: path.basename(repoRoot),
           defaultProvider: ollama.selectedModel,
           availableProviders: ollama.models,
           ollamaStatus: ollama.status,
@@ -202,6 +208,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         console.log(`[code-lens] Switched active repo to ${rootDir}`)
         return sendJson<ApiResponseMap['/api/switch-repo']>(res, 200, {
           rootDir,
+          repoKey: repositoryKey(rootDir),
           repoName: path.basename(rootDir),
           recentRepos: formatRecentRepos(),
         })
@@ -214,7 +221,9 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           || !Number.isSafeInteger(page) || page < 0) {
           return sendJson<ApiError>(res, 400, { error: '无效的查询类型或页码' })
         }
-        const snapshot = snapshots.search(rootDir)
+        const repo = await snapshots.prepare(rootDir, true)
+        if (!repo) return sendJson<ApiError>(res, 409, { error: '项目已变化，请刷新首页后重试' })
+        const snapshot = snapshots.search(repo)
         if (url.searchParams.get('repoHash') !== snapshot.info.home.repoHash) {
           return sendJson<ApiError>(res, 409, { error: '项目已变化，请刷新首页后重试' })
         }
@@ -225,26 +234,17 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
       if (req.method === 'GET' && url.pathname === '/api/atlas') {
         const repoRoot = rootDir
         const provider = url.searchParams.get('provider') || defaultModel
-        const { snapshot, tree } = snapshots.load(repoRoot)
+        const repo = await snapshots.prepare(repoRoot)
+        if (!repo) return sendJson<ApiError>(res, 409, { error: '项目已变化，请刷新首页后重试' })
+        const { snapshot, tree } = snapshots.load(repo)
         const fileTree = url.searchParams.get('includeTree') === '1'
           ? { tree, cachedPaths: listCachedPaths(repoRoot, provider, tree) }
           : undefined
         return sendJson<ApiResponseMap['/api/atlas']>(res, 200, { staticInfo: snapshot.info.home, fileTree })
       }
 
-      if (req.method === 'GET' && url.pathname === '/api/prompts') {
-        const current = readPromptConfig()
-        return sendJson<ApiResponseMap['/api/prompts']>(res, 200, {
-          current,
-          defaults: DEFAULT_PROMPTS,
-          presets: PROMPT_PRESETS,
-          isCustom: isCustomPromptConfig(current),
-        })
-      }
-
-      if (req.method === 'PUT' && url.pathname === '/api/prompts') {
-        const body = await readBody(req)
-        const current = writePromptConfig(body)
+      if (url.pathname === '/api/prompts' && (req.method === 'GET' || req.method === 'PUT')) {
+        const current = req.method === 'PUT' ? writePromptConfig(await readBody(req)) : readPromptConfig()
         return sendJson<ApiResponseMap['/api/prompts']>(res, 200, {
           current,
           defaults: DEFAULT_PROMPTS,
@@ -264,6 +264,9 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
 
       if (req.method === 'GET' && url.pathname === '/api/resolve-import') {
         const from = url.searchParams.get('from') || ''
+        if (url.searchParams.has('fileHash')) {
+          readSourceSnapshot(rootDir, from, { repoKey: expectedRepo, fileHash: url.searchParams.get('fileHash') })
+        }
         const spec = url.searchParams.get('spec') || ''
         const symbol = url.searchParams.get('symbol') || ''
         if (symbol) {
@@ -277,23 +280,25 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
       }
 
       if (req.method === 'GET' && url.pathname === '/api/usage') {
-        return sendJson<ApiResponseMap['/api/usage']>(res, 200, await readUsageSummary())
+        return sendJson<ApiResponseMap['/api/usage']>(res, 200, await readUsageSummary({ rootDir }))
       }
 
       if (req.method === 'GET' && url.pathname === '/api/file') {
         const repoRoot = rootDir
         const relPath = url.searchParams.get('path') || ''
         const provider = url.searchParams.get('provider') || defaultModel
-        const content = readAnalysisSource(repoRoot, relPath)
+        const { content, fileHash, repoKey } = readSourceSnapshot(repoRoot, relPath)
+        const lines = content.split('\n')
         await warmAstForPath(relPath)
         const astInfo = analyzeSourceAstSync(content, relPath)
-        const cached = readFileCheckpoint(repoRoot, relPath, provider, content)
+        const cached = readFileCheckpoint(repoRoot, relPath, provider, content, lines)
         const isMd = /\.(md|mdx|markdown)$/i.test(relPath)
-        const skeleton = !cached && !isMd ? buildFileSkeleton(content, relPath) : undefined
+        const skeleton = !cached && !isMd ? buildFileSkeleton(content, relPath, lines) : undefined
         return sendJson<ApiResponseMap['/api/file']>(res, 200, {
           path: relPath,
+          repoKey, fileHash,
           content,
-          totalLines: content.split('\n').length,
+          totalLines: lines.length,
           cached: Boolean(cached),
           annotation: cached,
           skeleton,
@@ -301,6 +306,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
           parseStatus: !astInfo.hasAst ? 'fallback' : astInfo.hasErrors ? 'partial' : 'parsed',
           foldRanges: astInfo.foldRanges,
           outline: astInfo.outline,
+          symbolLinks: astInfo.context?.symbolLinks,
         })
       }
 
@@ -311,11 +317,12 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const analysis = await prepareFileAnalysis({ rootDir: repoRoot, defaultModel, body, signal })
         const sendEvent = streamEvents(res)
         try {
-          const result = await analysis.run(sendEvent)
+          const result = await analysis.run(sendEvent, body.batchDeltas === true ? sendEvent : undefined)
           sendEvent({ type: 'done', ...result })
         } catch (err) {
           if (!signal.aborted && err?.name !== 'AbortError') {
-            sendEvent({ type: 'error', error: err instanceof Error ? err.message : String(err) })
+            sendEvent({ type: 'error', error: err instanceof Error ? err.message : String(err),
+              stale: err instanceof FileAnalysisError && err.statusCode === 409 || undefined })
           }
         } finally {
           if (!res.writableEnded && !res.destroyed) res.end()
@@ -325,6 +332,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
 
       if (req.method === 'POST' && url.pathname === '/api/ask') {
         const repoRoot = rootDir
+        cacheWriters.set(req, repoRoot)
         const body = await readBody(req)
         const relPath = String(body.path || '')
         const question = String(body.question || '').trim()
@@ -333,11 +341,8 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         const endLine = Math.max(startLine, Number(body.endLine) || startLine)
         if (!question) return sendJson<ApiError>(res, 400, { error: '请输入追问内容' })
 
-        const fullPath = resolveSafePath(repoRoot, relPath)
-        if (!fullPath || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-          return sendJson<ApiError>(res, 404, { error: 'File not found' })
-        }
-        const allLines = fs.readFileSync(fullPath, 'utf-8').split('\n')
+        const { content } = readSourceSnapshot(repoRoot, relPath, body)
+        const allLines = content.split('\n')
         const clampedEnd = Math.min(allLines.length, endLine)
         const code = allLines.slice(startLine - 1, clampedEnd).join('\n')
 
@@ -359,7 +364,7 @@ export function createRequestHandler({ initialRootDir, defaultModel, webDistDir 
         appendUsageLog({
           ts: new Date().toISOString(),
           repo: path.basename(repoRoot),
-          path: `${relPath} (追问 L${startLine}-L${clampedEnd})`,
+          rootDir: repoRoot, path: relPath, startLine, endLine: clampedEnd,
           provider,
           elapsedMs: result.elapsedMs,
           usage: result.usage,

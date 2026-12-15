@@ -1,13 +1,14 @@
 import type { CodeSegment, FileResponse } from '../../types'
 
 export interface CodeReaderProps {
+  questionReset?: number
   file: FileResponse | null
   provider: string
   ollamaReady: boolean
   recommendedModel: string
   isBusy: boolean
   statusText: string
-  statusKind: '' | 'cached' | 'loading' | 'error'
+  statusKind: '' | 'loading' | 'error'
   canCancel?: boolean
   onCancel?: () => void
   onRunGuide: (force?: boolean) => void

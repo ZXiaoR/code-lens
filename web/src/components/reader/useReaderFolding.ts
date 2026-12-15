@@ -5,20 +5,16 @@ import { computeFoldRanges, getTopLevelFoldStarts } from '../../lib/foldRanges'
 export function useReaderFolding(file: FileResponse | null, lines: string[], baseSegments: CodeSegment[] | undefined) {
   const [foldedLines, setFoldedLines] = useState<Set<number>>(new Set())
   useEffect(() => { setFoldedLines(new Set()) }, [file?.path])
+  const first = baseSegments?.[0]
+  const setupEnd = first?.category === 'setup' && first.startLine === 1 ? first.endLine : 0
   const foldRanges = useMemo(() => {
     const base =
       file?.foldRanges && file.foldRanges.length > 0
         ? new Map<number, number>(file.foldRanges)
         : computeFoldRanges(lines)
-    if (baseSegments) {
-      for (const seg of baseSegments) {
-        if (seg.category === 'setup' && seg.startLine === 1 && seg.endLine > 2 && !base.has(1)) {
-          base.set(1, seg.endLine)
-        }
-      }
-    }
+    if (setupEnd > 2 && !base.has(1)) base.set(1, setupEnd)
     return base
-  }, [lines, file?.foldRanges, baseSegments])
+  }, [lines, file?.foldRanges, setupEnd])
 
   const topLevelFoldStarts = useMemo(() => getTopLevelFoldStarts(foldRanges), [foldRanges])
 

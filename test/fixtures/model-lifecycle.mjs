@@ -75,11 +75,9 @@ try {
     await observed(active)
     if (endpoint.endsWith('stream')) await (await active.done).body.getReader().read()
     await until(() => calls === beforeCalls + 1, endpoint + ' did not reach model')
-    if (endpoint !== '/api/ask') {
-      const busy = await nativeFetch(base + '/api/cache/clear', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rootDir: root }) })
-      assert.equal(busy.status, 409)
-    }
+    const busy = await nativeFetch(base + '/api/cache/clear', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rootDir: root }) })
+    assert.equal(busy.status, 409)
     await cancelled(active)
     await until(() => closed === beforeClosed + 1, endpoint + ' left model generating')
     assert.equal(calls, beforeCalls + 1, 'Cancellation must not retry')

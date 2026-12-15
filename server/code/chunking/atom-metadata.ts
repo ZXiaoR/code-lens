@@ -10,7 +10,6 @@ export function isCommentOrBlank(line: string): boolean {
     t.startsWith('//') ||
     t.startsWith('/*') ||
     t.startsWith('*') ||
-    t.startsWith('*/') ||
     t.startsWith('#')
   )
 }
@@ -24,10 +23,8 @@ export function attachLeadingComments(lines: string[], declLine1: number, floorL
       prev.startsWith('//') ||
       prev.startsWith('/*') ||
       prev.startsWith('*') ||
-      prev.startsWith('*/') ||
       prev.startsWith('#') ||
-      prev.startsWith('@') ||
-      prev.startsWith('#[')
+      prev.startsWith('@')
     ) {
       start--
     } else {

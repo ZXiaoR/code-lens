@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import test, { beforeEach, afterEach } from 'node:test'
+import { analyzeSourceAstSync } from '../server/code/ast.ts'
 import { JSDOM } from 'jsdom'
 import { tsImport } from 'tsx/esm/api'
 import { fileURLToPath } from 'node:url'
@@ -125,8 +126,9 @@ test('home opens with static information and file navigation even without Ollama
       },
     }
     else if (route === '/api/usage') data = {
-      todayTokens: 0, totalTokens: 0, totalCalls: 3, byProvider: {},
-      entries: ['(项目架构图)', '(源码主线) a.ts', 'a.ts'].map(path => ({ path, provider: 'mock' })),
+      todayTokens: cachedPaths.length ? 42 : 0, totalTokens: cachedPaths.length ? 42 : 0, totalCalls: cachedPaths.length ? 3 : 0, byProvider: {},
+      entries: cachedPaths.length ? ['(项目架构图)', '(源码主线) a.ts', 'a.ts'].map(path => ({ path, provider: 'mock',
+        prompt: '已保存的追问' })) : [],
     }
     else if (route === '/api/prompts') data = { isCustom: false }
     else if (route === '/api/file') {
@@ -151,11 +153,17 @@ test('home opens with static information and file navigation even without Ollama
     assert.ok(container.querySelector('.tree-file-btn .cached-dot'))
     await event(container.querySelector('.usage-btn'), 'click')
     assert.deepEqual([...container.querySelectorAll('.usage-file')].map(el => el.textContent), ['a.ts'])
+    await event(button('看提示词'), 'click')
+    assert.match(container.textContent, /已保存的追问/)
+    assert.match(container.querySelector('.usage-btn').textContent, /42 tokens/)
     await event(button('清除项目缓存'), 'click')
     assert.match(container.textContent, /已清除当前项目的 2 项缓存/)
+    assert.doesNotMatch(container.textContent, /已保存的追问|看提示词|项目架构图/)
+    assert.equal(container.querySelector('.usage-row'), null)
+    assert.match(container.querySelector('.usage-btn').textContent, /^0 tokens/)
     await event(button('关闭'), 'click')
     assert.equal(container.querySelector('.tree-file-btn .cached-dot'), null)
-    assert.deepEqual(requests.slice(-2), [['/api/cache/clear', 'POST'], ['/api/atlas', 'GET']])
+    assert.deepEqual(requests.slice(-3), [['/api/cache/clear', 'POST'], ['/api/atlas', 'GET'], ['/api/usage', 'GET']])
     await event(button('b.ts'), 'click')
     assert.equal(container.querySelector('.file-path').textContent, 'b.ts')
     await event(container.querySelector('.repo-name-btn'), 'click')
@@ -166,7 +174,7 @@ test('home opens with static information and file navigation even without Ollama
 test('current annotations and markers follow the selected cache when switching, editing prompts and clearing', async t => {
   const tree = [{ name: 'main.ts', path: 'main.ts', type: 'file' }]
   const defaults = { block: 'base', overview: 'guide', ask: 'question' }
-  let current = defaults, cleared = false, fileReads = 0
+  let current = defaults, cleared = false, fileReads = 0, failClear = true
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     const parsed = new URL(String(url), 'http://localhost')
     const cached = parsed.searchParams.get('provider') === 'one' && current.block === 'base' && !cleared
@@ -182,8 +190,13 @@ test('current annotations and markers follow the selected cache when switching, 
         return Response.json({ current, defaults, presets: [], isCustom: false })
       case '/api/file':
         fileReads++
-        return Response.json(cached ? { ...fixture(), cached } : { ...fixture(), annotation: null })
+        return Response.json(cached ? { ...fixture(), cached } : { ...fixture(), annotation: null,
+          skeleton: { totalCount: 2, segments: segments.map(segment => ({ ...segment, pending: true, note: '' })) } })
+      case '/api/ask': return Response.json({ answer: '之前的回答', usage: { total: 15 } })
+      case '/api/analyze-stream':
+        return new Response('data: ' + JSON.stringify({ type: 'done', cached: false, annotation: fixture().annotation }) + '\n\n')
       case '/api/cache/clear':
+        if (failClear) return Response.json({ error: '正在分析' }, { status: 409 })
         cleared = true
         return Response.json({ removed: 1 })
       case '/api/usage': return Response.json({ todayTokens: 0, totalTokens: 0, totalCalls: 0, byProvider: {}, entries: [] })
@@ -216,10 +229,24 @@ test('current annotations and markers follow the selected cache when switching, 
     if (slot === '区块追问') assert.equal(fileReads, 3)
     check(value !== 'changed')
   }
+  await event(button('追问'), 'click')
+  await input(container.querySelector('.qa-input'), '之前的问题')
+  await act(async () => container.querySelector('.qa-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  await input(container.querySelector('.qa-input'), '草稿')
   await event(container.querySelector('.usage-btn'), 'click')
+  await event(button('清除项目缓存'), 'click')
+  assert.match(container.textContent, /之前的回答/)
+  assert.equal(container.querySelector('.qa-input').value, '草稿')
+  failClear = false
   await event(button('清除项目缓存'), 'click')
   await event(button('关闭'), 'click')
   check(false)
+  await event(button('全文精读'), 'click')
+  assert.match(container.textContent, /根据输入选择返回值/)
+  assert.doesNotMatch(container.textContent, /之前的问题|之前的回答/)
+  assert.equal(container.querySelector('.qa-input'), null)
+  await event(button('追问'), 'click')
+  assert.equal(container.querySelector('.qa-input').value, '')
 })
 
 test('home shows project positioning when language data is unavailable', async () => {
@@ -443,6 +470,32 @@ test('questions retain answers and token accounting, and cancellation stops pend
   assert.doesNotMatch(container.textContent, /输入乘以二/)
 })
 
+test('JS and TS symbol clicks follow the binding at each position, including after escaped text', async () => {
+  for (const [path, name] of [['main.ts', 'adjust'], ['run.js', 'combine']]) {
+    const content = [
+      `import { base as ${name} } from './math'`,
+      `class View { ${name}() { return 1 } }`,
+      `function shadow(${name}) {`,
+      `  return ${name}(3)`,
+      '}',
+      'function run(obj) {',
+      `  return "🌏<&" + obj.${name}(1) + ${name}(2) // ${name}`,
+      '}',
+    ].join('\n')
+    const { outline, context } = analyzeSourceAstSync(content, path)
+    await render({ file: { ...fixture(path), content, outline, totalLines: 8, foldRanges: [], annotation: null,
+      symbolLinks: context.symbolLinks } })
+    const links = [...container.querySelectorAll('.code-text .sym-link')]
+    assert.deepEqual(links.map(el => [el.textContent, el.dataset.targetLine, el.dataset.spec]),
+      [[name, '3', undefined], ['obj', '6', undefined], [name, undefined, './math']])
+    assert.deepEqual([...container.querySelectorAll('.code-text')].map(line => line.textContent), content.split('\n'))
+    await event(links[0], 'click')
+    assert.equal(scrolled.at(-1).element.dataset.line, '3')
+    await event(links[2], 'click')
+    assert.deepEqual(calls.at(-1), ['symbol', './math', 'base'])
+  }
+})
+
 test('imported symbol links and pending section actions keep their original callbacks', async () => {
   const file = { ...fixture(), content: "import { twice } from './helper'\nexport function outer() {\n  return twice(2)\n}",
     totalLines: 4, annotation: null, outline: [{ name: 'outer', line: 2, kind: 'fn' }], foldRanges: [[2, 4]],
@@ -457,6 +510,64 @@ test('imported symbol links and pending section actions keep their original call
   await render({ ollamaReady: false })
   assert.equal(button('文件导览').disabled, true)
   assert.equal(button('全文精读').disabled, true)
+})
+
+test('highlighted import paths navigate without linking unrelated strings or changing source text', async () => {
+  for (const [path, content, expected] of [
+    ['entry.ts', "import { tool } from './a&b'\nimport './theme.css'\n// import './skip'\nconst from = './skip'", ['./a&b', './theme.css']],
+    ['run.js', 'const x = require("../module"); const y = "./skip"\nconst task = import("@/jobs")', ['../module', '@/jobs']],
+    ['app.go', 'import "example/part"\nimport (\n  lib "example/util"\n)\nvar message = "example/skip"', ['example/part', 'example/util']],
+    ['hooks.go', 'import _ "example/init"\nimport (\n  . "example/tools"\n)', ['example/init', 'example/tools']],
+  ]) {
+    await render({ file: { ...fixture(path), content, totalLines: content.split('\n').length,
+      annotation: null, outline: [], foldRanges: [] } })
+    const links = [...container.querySelectorAll('.code-text .import-link')]
+    assert.deepEqual(links.map(link => link.dataset.spec), expected)
+    assert.deepEqual([...container.querySelectorAll('.code-text')].map(line => line.textContent), content.split('\n'))
+    for (const link of links) {
+      await event(link, 'click')
+      assert.deepEqual(calls.at(-1), ['import', link.dataset.spec])
+    }
+  }
+})
+
+test('usage links retain question line numbers, support legacy labels and exclude other projects', async t => {
+  const { UsageModal } = await tsImport('../web/src/components/UsageModal.tsx', { parentURL: import.meta.url,
+    tsconfig: fileURLToPath(new URL('../web/tsconfig.json', import.meta.url)) })
+  const entries = [
+    { repo: 'app', repoKey: 'one', path: 'src/view.ts', startLine: 8, endLine: 9 },
+    { repo: 'app', path: 'src/old.ts (追问 L12-L13)' },
+    { repo: 'app', repoKey: 'two', path: 'src/view.ts' },
+    { repo: 'other', path: 'src/old.ts' },
+  ]
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ todayTokens: 0, totalTokens: 0, totalCalls: 4,
+    currentRepo: { rootDir: '/one/app', key: 'one' }, entries, byProvider: {} }))
+  await act(async () => root.render(createElement(UsageModal, { open: true, rootDir: '/one/app', repoName: 'app',
+    onOpenFile: (...args) => calls.push(args), onClose() {} })))
+  await flush()
+  const links = [...container.querySelectorAll('.usage-file')]
+  assert.equal(links.length, 2)
+  for (const link of links) await event(link, 'click')
+  assert.deepEqual(calls, [['src/view.ts', 8], ['src/old.ts', 12]])
+})
+
+test('automatic grouping respects fold boundaries and leaves incoming segments untouched', async () => {
+  const file = fixture()
+  const [outer, inner] = file.annotation.segments
+  file.annotation.segments = [{ ...outer, endLine: 4 }, { ...outer, startLine: 5 }, inner]
+  await render({ file })
+  assert.deepEqual([...container.querySelectorAll('.stage-badge')].map(el => el.textContent),
+    ['outer · 1/2', 'outer · 2/2'])
+  assert.ok(file.annotation.segments.every(seg => !seg.parentGroup))
+})
+
+test('an interruption before the final overview offers summary-only resume', async () => {
+  const file = fixture()
+  file.annotation.completedCount = file.annotation.totalCount
+  await render({ file })
+  assert.equal(button('全文已精读'), undefined)
+  await event(button('汇总全文概览'), 'click')
+  assert.deepEqual(calls.at(-1), ['full', false])
 })
 
 test('annotation updates on the same file retain folds and open refresh state; empty state stays usable', async () => {
@@ -518,6 +629,97 @@ test('note width keeps its limits and restores the stored value when the reader 
   assert.equal(container.querySelector('.file-card').style.getPropertyValue('--note-width'), '680px')
 })
 
+
+test('reopening a changed file isolates delayed batches, completion and question responses', async t => {
+  const repoKey = 'test-repo'
+  let fileHash = 'revision-one'
+  const jobs = []
+  const question = Promise.withResolvers()
+  let ask
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    const { pathname, searchParams } = new URL(url, 'http://localhost')
+    if (pathname === '/api/meta' && searchParams.has('repoKey')) {
+      assert.equal(searchParams.get('repoKey'), repoKey)
+      return Response.json({ error: '当前项目已切换，请刷新页面后重试' }, { status: 409 })
+    }
+    if (pathname === '/api/meta') return Response.json({ rootDir: '/repo', repoKey, repoName: 'test', defaultProvider: 'mock',
+      availableProviders: ['mock'], ollamaStatus: 'ready', recentRepos: [] })
+    if (pathname === '/api/atlas' || pathname === '/api/file') assert.equal(searchParams.get('repoKey'), repoKey)
+    if (pathname === '/api/atlas') return Response.json({
+      fileTree: { tree: [{ name: 'main.ts', path: 'main.ts', type: 'file' }], cachedPaths: [] },
+      staticInfo: { repoHash: 'snapshot', repoName: 'test', stack: [], totalCodeFiles: 1, summary: '', facts: { extensions: [] } },
+    })
+    if (pathname === '/api/file') {
+      const file = fixture()
+      file.annotation.summary = fileHash
+      return Response.json({ ...file, repoKey, fileHash, content: fileHash === 'revision-one' ? source : source.replace('x * 2', 'x * 3') })
+    }
+    if (pathname === '/api/ask') {
+      ask = { signal: options.signal, body: JSON.parse(options.body) }
+      return question.promise
+    }
+    if (pathname === '/api/analyze-stream') {
+      const body = JSON.parse(options.body)
+      return new Response(new ReadableStream({ start(stream) { jobs.push({ stream, body, signal: options.signal }) } }))
+    }
+    return Response.json({})
+  })
+  const send = async (job, summary) => {
+    const annotation = { ...fixture().annotation, summary }
+    const events = [{ type: 'batch', annotation, batchIndex: 1, totalBatches: 1 }, { type: 'done', cached: false, annotation }]
+    await act(async () => {
+      for (const event of events) job.stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'))
+      job.stream.close()
+    })
+    await flush()
+  }
+  await act(async () => root.render(createElement(App)))
+  await flush()
+  await event(button('main.ts'), 'click')
+  await event(button('追问'), 'click')
+  await input(container.querySelector('.qa-input'), '旧源码的问题')
+  await act(async () => container.querySelector('.qa-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  assert.equal(ask.body.repoKey, repoKey)
+  assert.equal(ask.body.fileHash, fileHash)
+  await event(button('继续精读'), 'click')
+  assert.equal(jobs[0].body.repoKey, repoKey)
+  assert.equal(jobs[0].body.fileHash, fileHash)
+  assert.ok(!('content' in jobs[0].body))
+  await event(button('main.ts'), 'click')
+  assert.equal(jobs[0].signal.aborted, false, 'reopening the same revision keeps the job')
+  fileHash = 'revision-two'
+  await event(button('main.ts'), 'click')
+  assert.equal(jobs[0].signal.aborted, true)
+  assert.equal(ask.signal.aborted, true)
+  assert.match(container.textContent, /revision-two/)
+  await event(button('继续精读'), 'click')
+  assert.equal(jobs[1].body.fileHash, fileHash)
+  await act(async () => question.resolve(Response.json({ answer: '旧问题的回答', usage: { total: 70 } })))
+  await send(jobs[0], '过期批次')
+  assert.doesNotMatch(container.textContent, /旧问题的回答|过期批次|revision-one/)
+  assert.ok(button('暂停'), 'old completion cannot end the new job')
+  assert.equal(container.querySelector('.cached-dot'), null)
+  await send(jobs[1], '当前批次')
+  assert.match(container.textContent, /当前批次/)
+  assert.ok(container.querySelector('.cached-dot'))
+  await event(container.querySelector('.model-trigger'), 'click')
+  await event(button('刷新模型列表'), 'click')
+  assert.match(container.textContent, /当前项目已切换，请刷新页面后重试/)
+  assert.match(container.textContent, /当前批次/)
+  assert.match(container.querySelector('.usage-btn').textContent, /^15 tokens/)
+  await event(button('继续精读'), 'click')
+  await act(async () => {
+    const events = [
+      { type: 'batch', annotation: fixture().annotation, batchIndex: 1, totalBatches: 1 },
+      { type: 'usage', usage: { total: 45 } },
+      { type: 'error', error: '汇总失败' },
+    ]
+    for (const event of events) jobs[2].stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'))
+    jobs[2].stream.close()
+  })
+  await flush()
+  assert.match(container.querySelector('.usage-btn').textContent, /^60 tokens/)
+})
 
 test('usage modal disables project cache clearing while a background file analysis is running', async t => {
   let stream
@@ -647,4 +849,46 @@ test('sidebar searches files and definitions together and opens the exact source
     assert.ok(button('read.ts'))
     assert.equal(requests.length, 3)
   } finally { globalThis.fetch = previous }
+})
+
+test('reopening the same source honors invalidated annotations and a stale stream removes its cache marker', async t => {
+  let stream
+  const file = { ...fixture(), repoKey: 'repo', fileHash: 'unchanged', annotation: null,
+    skeleton: { segments: segments.map(s => ({ ...s, pending: true })), totalCount: 2 } }
+  t.mock.method(globalThis, 'fetch', async url => {
+    const route = new URL(String(url), 'http://localhost').pathname
+    if (route === '/api/meta') return Response.json({ rootDir: '/repo', repoKey: 'repo', repoName: 'test', defaultProvider: 'mock',
+      availableProviders: ['mock'], ollamaStatus: 'ready', recentRepos: [] })
+    if (route === '/api/atlas') return Response.json({
+      fileTree: { tree: [{ name: file.path, path: file.path, type: 'file' }], cachedPaths: [] },
+      staticInfo: { repoHash: 'snapshot', repoName: 'test', stack: [], totalCodeFiles: 1, summary: '', facts: { extensions: [] } },
+    })
+    if (route === '/api/file') return Response.json(file)
+    if (route === '/api/analyze-stream') {
+      return new Response(new ReadableStream({ start(controller) { stream = controller } }))
+    }
+    return Response.json({})
+  })
+  const frame = async event => {
+    await act(async () => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n')))
+    await flush()
+  }
+  await act(async () => root.render(createElement(App)))
+  await flush()
+  await event(button('main.ts'), 'click')
+  await event(button('全文精读'), 'click')
+  const annotation = { ...fixture().annotation, summary: '过期注解' }
+  await frame({ type: 'batch', annotation, batchIndex: 1, totalBatches: 2 })
+  assert.match(container.textContent, /过期注解/)
+  assert.ok(container.querySelector('.analyzing-dot'))
+  await event(button('main.ts'), 'click')
+  assert.doesNotMatch(container.textContent, /过期注解/)
+  await frame({ type: 'error', error: '依赖文件已变化', stale: true })
+  assert.equal(container.querySelector('.cached-dot'), null)
+  assert.match(container.textContent, /依赖文件已变化/)
+  await event(button('全文精读'), 'click')
+  await frame({ type: 'batch', annotation, batchIndex: 1, totalBatches: 2 })
+  await frame({ type: 'error', error: '分析提示词已变化', stale: true })
+  assert.doesNotMatch(container.textContent, /过期注解/)
+  assert.equal(container.querySelector('.cached-dot'), null)
 })

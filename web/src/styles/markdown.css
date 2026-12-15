@@ -1,5 +1,9 @@
 /* ── Markdown Editorial Preview ─────────────────────────────── */
 .md-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  width: 100%;
   max-width: 860px;
   margin: 0 auto;
   padding: 2rem 2.25rem 2.75rem;

@@ -109,7 +109,6 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
   const liveGeomRef = useRef<ConnectorGeom | null>(null)
   const cardElsRef = useRef<Record<string, HTMLDivElement | null>>({})
   const badgeElsRef = useRef<Record<string, HTMLButtonElement | null>>({})
-  const rafRef = useRef<number>(0)
 
   const registerCardEl = useCallback((key: string, el: HTMLDivElement | null) => {
     cardElsRef.current[key] = el
@@ -161,15 +160,22 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
 
     const findVisibleLineEl = (start: number, end: number): [HTMLElement, HTMLElement] | null => {
       let firstEl: HTMLElement | null = null
-      let lastEl: HTMLElement | null = null
+      let firstLn = start
       for (let ln = start; ln <= end; ln++) {
         const el = codePaneEl.querySelector<HTMLElement>(`[data-line="${ln}"]`)
         if (el) {
-          if (!firstEl) firstEl = el
-          lastEl = el
+          firstEl = el
+          firstLn = ln
+          break
         }
       }
-      return firstEl && lastEl ? [firstEl, lastEl] : null
+      if (!firstEl) return null
+      if (firstLn === end) return [firstEl, firstEl]
+      for (let ln = end; ln > firstLn; ln--) {
+        const el = codePaneEl.querySelector<HTMLElement>(`[data-line="${ln}"]`)
+        if (el) return [firstEl, el]
+      }
+      return [firstEl, firstEl]
     }
 
     if (hoveredKeyLine) {
@@ -256,12 +262,6 @@ export function useConnectorGeometry({ filePath, showNotes, visibleCards, hovere
   useLayoutEffect(() => {
     measureConnector(false)
   }, [measureConnector, noteWidth, foldedLines, qaBySeg, openAskKey])
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
-    }
-  }, [])
 
   useEffect(() => {
     if (codePaneRef.current) codePaneRef.current.scrollTop = 0

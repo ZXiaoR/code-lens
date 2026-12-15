@@ -1,7 +1,15 @@
-.facts-line, .facts-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.facts-line { justify-content: space-between; }
-.facts-foot { color: var(--ink-3); font-size: 12px; margin-top: auto; }
-.facts-pager button { width: 28px; height: 26px; border: 1px solid #dbe2ec; border-radius: 5px; font-size: 18px; }
+.facts-foot, .facts-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.facts-foot { justify-content: space-between; color: var(--ink-3); font-size: 12px; margin-top: 12px; }
+.facts-pager button {
+  width: 28px;
+  height: 26px;
+  border: 1px solid #dbe2ec;
+  border-radius: 5px;
+  font-size: 18px;
+  color: var(--ink-2);
+  background: #ffffff;
+  cursor: pointer;
+}
 .facts-pager button:enabled:hover { color: var(--brand); background: var(--brand-bg); }
 .facts-pager button:disabled { opacity: .5; cursor: default; }
 
@@ -24,4 +32,3 @@
 .facts-lang-item b { color: var(--ink-3); font-weight: 400; }
 
 .facts-results { min-width: 0; }
-.facts-results .facts-foot { margin-top: 12px; }

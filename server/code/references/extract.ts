@@ -1,7 +1,8 @@
 import { isNode } from '../ast/nodes.js'
+import { indexBindings } from '../ast/bindings.js'
 import { Parser, type Node } from 'web-tree-sitter'
 import { extractOutlineFromTree } from '../ast/outline.js'
-import type { OutlineSymbol } from '../types.js'
+import type { FileOutlineSymbol } from '../../../shared/api.js'
 import { detectGrammarForPath, getLoadedGrammar } from '../ast/grammar.js'
 
 type ReferenceKind = 'import' | 'type_import' | 're_export' | 'dynamic_import' | 'require' | 'module'
@@ -61,16 +62,20 @@ function scriptImports(root: Node, offset: number): ImportSite[] {
   const nodeTypes = ['import_statement', 'export_statement']
   const text = root.text
   const loader = text.includes('tsx/esm/api') ? tsxBindings(root) : undefined
+  let bindings: ReturnType<typeof indexBindings> | undefined
   if (loader || /\b(?:import|require)\s*(?:\/\*|\()/.test(text)) nodeTypes.push('call_expression')
   for (const node of root.descendantsOfType(nodeTypes).filter(isNode)) {
     let kind: ReferenceKind = 'import'
     let source = node.childForFieldName('source')
     if (node.type === 'call_expression') {
-      const fn = node.childForFieldName('function')?.text
+      const callee = node.childForFieldName('function')
+      if (!callee) continue
+      const fn = callee.text
       const custom = fn !== 'import' && fn !== 'require'
       if (custom && (!fn || !loader?.(node, fn))) continue
       const args = node.childForFieldName('arguments')?.namedChildren.filter(isNode).filter(n => n.type !== 'comment')
       if (!args?.length || (fn === 'require' && args.length !== 1)) continue
+      if (fn === 'require' && !(bindings ??= indexBindings(root)).isUnbound(callee)) continue
       if (custom && (args.length !== 2 || args[1].text !== 'import.meta.url')) continue
       source = args[0]
       kind = fn === 'require' ? 'require' : 'dynamic_import'
@@ -166,7 +171,7 @@ function rustImports(root: Node): ImportSite[] {
   return sites
 }
 
-function jvmImports(root: Node, declarations: Set<string>): ImportSite[] {
+function collectJvmNames(root: Node, declarations: Set<string>) {
   const top = root.namedChildren.filter(isNode)
   const pkg = top.find(n => n.type === 'package_declaration' || n.type === 'package_header')?.firstNamedChild?.text
   for (const declaration of top) {
@@ -174,8 +179,12 @@ function jvmImports(root: Node, declarations: Set<string>): ImportSite[] {
     const name = declaration.childForFieldName('name')
       ?? declaration.namedChildren.filter(isNode).find(n => n.type === 'type_identifier' || n.type === 'simple_identifier')
       ?? declaration.namedChildren.filter(isNode).find(n => n.type === 'variable_declaration')?.firstNamedChild
-    if (name) declarations.add(pkg ? pkg + '.' + name.text : name.text)
+    if (name && !name.isMissing && !name.hasError) declarations.add(pkg ? pkg + '.' + name.text : name.text)
   }
+}
+
+function jvmImports(root: Node, declarations: Set<string>): ImportSite[] {
+  collectJvmNames(root, declarations)
   return root.descendantsOfType(['import_header', 'import_declaration']).filter(isNode).flatMap(node => {
     const name = node.firstNamedChild?.text
     if (!name) return []
@@ -185,7 +194,7 @@ function jvmImports(root: Node, declarations: Set<string>): ImportSite[] {
 }
 
 /** Retain only strings and positions, never syntax nodes. */
-export function extractImports(file: string, content: string, outline: OutlineSymbol[], declarations?: Set<string>): ImportSite[] {
+export function extractImports(file: string, content: string, outline: FileOutlineSymbol[] | null, declarations?: Set<string>): ImportSite[] {
   const component = /\.(?:vue|svelte)$/i.test(file)
   const grammar = component ? 'typescript' : detectGrammarForPath(file)
   const lang = getLoadedGrammar(grammar)
@@ -198,7 +207,13 @@ export function extractImports(file: string, content: string, outline: OutlineSy
     if (!tree) throw new Error('Failed to parse ' + file)
     try {
       const root = tree.rootNode
-      for (const symbol of extractOutlineFromTree(root, 'identifiers')) {
+      // Skipped JVM sources contribute only top-level candidates until an
+      // explicit import uniquely resolves to the file.
+      if (!outline) {
+        if (jvm && declarations) collectJvmNames(root, declarations)
+        return []
+      }
+      for (const symbol of extractOutlineFromTree(root, 'identifiers', grammar)) {
         outline.push({ ...symbol, line: symbol.line + offset })
       }
       if (!declarations) return []
@@ -212,7 +227,7 @@ export function extractImports(file: string, content: string, outline: OutlineSy
           return source ? [{ spec: source.text.slice(1, -1), kind: 'import' as const, line: source.startPosition.row + 1 }] : []
         })
       }
-      return scriptImports(root, offset)
+      return grammar === 'javascript' || grammar === 'typescript' || grammar === 'tsx' ? scriptImports(root, offset) : []
     } finally { tree.delete() }
   }
   try {

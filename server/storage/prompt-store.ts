@@ -1,9 +1,8 @@
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import type { PromptConfig } from '../../shared/api.js'
+import { CACHE_DIR } from './cache.js'
 
-const CACHE_DIR = path.join(os.homedir(), '.code-lens-cache')
 const PROMPTS_PATH = path.join(CACHE_DIR, '_prompts.json')
 export function readPromptOverrides(): Partial<PromptConfig> | null {
   return fs.existsSync(PROMPTS_PATH) ? JSON.parse(fs.readFileSync(PROMPTS_PATH, 'utf-8')) : null

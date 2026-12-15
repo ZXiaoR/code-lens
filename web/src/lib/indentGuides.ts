@@ -42,26 +42,15 @@ export function computeFileIndentGuides(lines: string[]): FileIndentGuides {
   // Fill blank lines with the minimum of surrounding non-empty indent levels
   // so vertical guide lines stay continuous inside blocks without leaking outside.
   const levels = new Array<number>(lines.length).fill(0)
+  let prev = 0
   for (let i = 0; i < raw.length; i++) {
-    if (raw[i] >= 0) {
-      levels[i] = raw[i]
-      continue
-    }
-    let prev = 0
-    for (let p = i - 1; p >= 0; p--) {
-      if (raw[p] >= 0) {
-        prev = raw[p]
-        break
-      }
-    }
-    let next = 0
-    for (let n = i + 1; n < raw.length; n++) {
-      if (raw[n] >= 0) {
-        next = raw[n]
-        break
-      }
-    }
-    levels[i] = Math.min(prev, next)
+    if (raw[i] >= 0) prev = raw[i]
+    levels[i] = prev
+  }
+  let next = 0
+  for (let i = raw.length - 1; i >= 0; i--) {
+    if (raw[i] >= 0) next = raw[i]
+    else if (next < levels[i]) levels[i] = next
   }
 
   return { unit, levels }

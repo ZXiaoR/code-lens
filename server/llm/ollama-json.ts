@@ -1,7 +1,6 @@
 import { DEFAULT_CONTEXT_BUDGET, ContextBudgetError, estimateTokens } from './budget.js'
 
 import { ModelOutputError, requestOllamaChat } from './ollama-client.js'
-export { ModelOutputError } from './ollama-client.js'
 
 interface OllamaJsonOptions {
   baseUrl: string

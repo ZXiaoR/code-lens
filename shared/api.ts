@@ -58,10 +58,27 @@ export interface FileAnnotation extends FileOverview {
   complete: boolean
 }
 export type AnalysisEvent =
+  | { type: 'usage'; usage: TokenUsage }
   | { type: 'init'; annotation: FileAnnotation; totalBatches: number }
   | { type: 'queued'; position: number }
   | { type: 'summarizing'; kind: 'quick' | 'full' }
   | { type: 'batch'; batchIndex: number; totalBatches: number; annotation: FileAnnotation }
+
+// Only opted-in HTTP clients receive deltas. UI consumers still see full snapshots.
+export interface BatchDelta extends Pick<FileAnnotation, 'usage' | 'elapsedMs' | 'completedCount' | 'complete'> {
+  resetOverview?: boolean
+  changes: { index: number; segment: CodeSegment }[]
+}
+export interface BatchDeltaEvent {
+  type: 'batch-delta'
+  batchIndex: number
+  totalBatches: number
+  delta: BatchDelta
+}
+
+/** Source line is one-based. Column is a zero-based UTF-16 offset. */
+export type SymbolLink = { line: number; column: number; name: string } &
+  ({ targetLine: number } | { spec: string; symbol: string })
 
 export interface FileOutlineSymbol {
   name: string
@@ -80,7 +97,13 @@ export interface EmbeddedLanguage {
   language: 'javascript' | 'typescript' | 'tsx' | 'css' | 'scss'
 }
 
-export interface FileResponse {
+/** Stable repository identity plus the exact source snapshot opened by the reader. */
+export interface SourceVersion {
+  repoKey: string
+  fileHash: string
+}
+
+export interface FileResponse extends SourceVersion {
   embeddedLanguages?: EmbeddedLanguage[]
   parseStatus?: 'parsed' | 'partial' | 'fallback'
   path: string
@@ -91,6 +114,7 @@ export interface FileResponse {
   skeleton?: FileSkeleton
   foldRanges?: [number, number][]
   outline?: FileOutlineSymbol[]
+  symbolLinks?: SymbolLink[]
 }
 
 export interface RecentRepoItem {
@@ -102,6 +126,7 @@ export type OllamaStatus = 'ready' | 'no_models' | 'offline'
 
 export interface MetaResponse {
   rootDir: string
+  repoKey: string
   repoName: string
   defaultProvider: string
   availableProviders: string[]
@@ -124,6 +149,9 @@ export interface TreeResponse {
 export interface UsageEntry {
   ts: string
   repo: string
+  repoKey?: string
+  startLine?: number
+  endLine?: number
   path: string
   provider: string
   elapsedMs?: number
@@ -132,6 +160,7 @@ export interface UsageEntry {
 }
 
 export interface UsageResponse {
+  currentRepo?: { rootDir: string; key: string }
   totalTokens: number
   todayTokens: number
   totalCalls: number
@@ -178,8 +207,10 @@ export interface HomeAtlasResponse {
 }
 
 export interface ApiError { error: string }
-export interface AnalyzeFileRequest {
+// Legacy callers may omit both fields. The reader always supplies the pair.
+export interface AnalyzeFileRequest extends Partial<SourceVersion> {
   path: string
+  batchDeltas?: boolean
   provider?: string
   force?: boolean
   mode?: AnalysisMode
@@ -188,13 +219,13 @@ export interface AnalyzeFileRequest {
 export interface AnalyzeFileResponse { cached: boolean; annotation: FileAnnotation }
 export type AnalyzeStreamEvent = AnalysisEvent
   | ({ type: 'done' } & AnalyzeFileResponse)
-  | ({ type: 'error' } & ApiError)
+  | ({ type: 'error'; stale?: boolean } & ApiError)
 export interface SwitchRepoRequest { path: string }
-export interface SwitchRepoResponse { rootDir: string; repoName: string; recentRepos: RecentRepoItem[] }
+export interface SwitchRepoResponse { rootDir: string; repoKey: string; repoName: string; recentRepos: RecentRepoItem[] }
 export interface ClearCacheRequest { rootDir: string }
 export interface ClearCacheResponse { removed: number }
-export interface ResolveImportResponse { path: string; symbol?: string }
-export interface AskBlockRequest {
+export interface ResolveImportResponse { path: string; symbol?: string; line?: number }
+export interface AskBlockRequest extends Partial<SourceVersion> {
   path: string
   startLine: number
   endLine: number

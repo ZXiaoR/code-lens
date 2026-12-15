@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   analyzeFileStream,
+  StaleAnalysisError,
   clearProjectCache,
   type AnalysisMode,
   fetchAtlas,
@@ -26,6 +27,7 @@ import type {
   FileResponse,
   OllamaStatus,
   RecentRepoItem,
+  SourceVersion,
   TreeNode,
 } from './types'
 
@@ -37,12 +39,19 @@ interface LiveJob {
   targetStartLine?: number
 }
 
-function makeJobKey(model: string, relPath: string): string {
-  return `${model}::${relPath}`
+type JobSource = SourceVersion & { path: string }
+
+function makeJobKey(model: string, source: JobSource): string {
+  return JSON.stringify([source.repoKey, source.path, source.fileHash, model])
+}
+
+function sameSource(a: JobSource | null, b: JobSource) {
+  return a?.path === b.path && a.repoKey === b.repoKey && a.fileHash === b.fileHash
 }
 
 export function App() {
   const [rootDir, setRootDir] = useState('')
+  const [repoKey, setRepoKey] = useState('')
   const [repoName, setRepoName] = useState('')
   const [recentRepos, setRecentRepos] = useState<RecentRepoItem[]>([])
   const [provider, setProvider] = useState('qwen3:14b')
@@ -65,53 +74,57 @@ export function App() {
   const [promptModalOpen, setPromptModalOpen] = useState(false)
   const [isCustomPrompt, setIsCustomPrompt] = useState(false)
   const [atlasData, setAtlasData] = useState<HomeAtlasResponse | null>(null)
+  const [questionReset, setQuestionReset] = useState(0)
   const [clearingCache, setClearingCache] = useState(false)
   const [cacheNotice, setCacheNotice] = useState('')
   const [atlasError, setAtlasError] = useState('')
   const [jumpTarget, setJumpTarget] = useState<{ symbol?: string; line?: number; seq: number } | null>(null)
+  const needsUsageRefresh = useRef(true)
   const promptRevisionRef = useRef(0)
   const fileRequestRef = useRef(0)
   const atlasLoadRef = useRef(0)
   const treeLoadRef = useRef(0)
+  const metaLoadRef = useRef(0)
 
-  const currentPathRef = useRef<string | null>(null)
-  currentPathRef.current = currentFile?.path ?? null
+  const currentFileRef = useRef(currentFile)
+  currentFileRef.current = currentFile
   const providerRef = useRef(provider)
   providerRef.current = provider
-  const jobControllersRef = useRef<Map<string, AbortController>>(new Map())
+  const jobControllersRef = useRef(new Map<string, JobSource & { controller: AbortController }>())
 
   useEffect(() => () => {
     fileRequestRef.current++
     atlasLoadRef.current++
     treeLoadRef.current++
-    jobControllersRef.current.forEach((controller) => controller.abort())
+    metaLoadRef.current++
+    jobControllersRef.current.forEach(({ controller }) => controller.abort())
   }, [])
 
-  const loadTree = useCallback(async (model: string) => {
+  const loadTree = useCallback(async (model: string, key: string) => {
     const request = ++treeLoadRef.current
-    const res = await fetchTree(model)
+    const res = await fetchTree(model, key)
     if (request !== treeLoadRef.current) return
     setTree(res.tree)
     setCachedPaths(new Set(res.cachedPaths))
   }, [])
 
-  const loadAtlas = useCallback(async (model: string) => {
+  const loadAtlas = useCallback(async (model: string, key: string) => {
     const request = ++atlasLoadRef.current
     const treeRequest = ++treeLoadRef.current
     setAtlasError('')
     try {
-      const { fileTree, ...res } = await fetchAtlas(model, true)
+      const { fileTree, ...res } = await fetchAtlas(model, true, key)
       if (request !== atlasLoadRef.current) return
       if (fileTree && treeRequest === treeLoadRef.current) {
         setTree(fileTree.tree)
         setCachedPaths(new Set(fileTree.cachedPaths))
       }
       setAtlasData(res)
-      if (!fileTree && treeRequest === treeLoadRef.current) await loadTree(model)
+      if (!fileTree && treeRequest === treeLoadRef.current) await loadTree(model, key)
     } catch (error) {
       if (request !== atlasLoadRef.current) return
       setAtlasError(error instanceof Error ? error.message : String(error))
-      if (treeRequest === treeLoadRef.current) await loadTree(model).catch(() => {})
+      if (treeRequest === treeLoadRef.current) await loadTree(model, key).catch(() => {})
     }
   }, [loadTree])
 
@@ -129,25 +142,31 @@ export function App() {
     setAtlasError('')
     try {
       const { removed } = await clearProjectCache(rootDir)
+      if (!repoKey || currentFileRef.current?.repoKey === repoKey) setQuestionReset(value => value + 1)
+      needsUsageRefresh.current = true
       if (request !== atlasLoadRef.current) return
       setCachedPaths(new Set())
       reloadCurrentFile()
       setCacheHits(0)
-      setCacheNotice(removed ? `已清除当前项目的 ${removed} 项缓存` : '当前项目暂无可清除的缓存')
-      await loadAtlas(providerRef.current)
+      setCacheNotice(`已清除当前项目的 ${removed} 项缓存，并删除该项目的全部用量记录`)
+      await loadAtlas(providerRef.current, repoKey)
     } catch (error) {
-      if (request === atlasLoadRef.current) setAtlasError(error instanceof Error ? error.message : String(error))
+      if (request === atlasLoadRef.current) setCacheNotice(error instanceof Error ? error.message : String(error))
     } finally {
       setClearingCache(false)
     }
   }
 
   const refreshMeta = useCallback(
-    async (reloadData = false) => {
+    async (expectedRepo?: string) => {
+      const request = ++metaLoadRef.current
       setRecheckingOllama(true)
       try {
-        const meta = await fetchMeta()
+        const meta = await fetchMeta(expectedRepo)
+        if (request !== metaLoadRef.current) return
+        if (expectedRepo && meta.repoKey !== expectedRepo) throw new Error('当前项目已切换，请刷新页面后重试')
         setRootDir(meta.rootDir)
+        setRepoKey(meta.repoKey)
         setRepoName(meta.repoName)
         setRecentRepos(meta.recentRepos || [])
         setOllamaStatus(meta.ollamaStatus || (meta.availableProviders.length ? 'ready' : 'no_models'))
@@ -155,35 +174,45 @@ export function App() {
         setAvailableProviders(meta.availableProviders)
         if (meta.defaultProvider !== providerRef.current) setCachedPaths(new Set())
         setProvider(meta.defaultProvider)
-        if (reloadData) {
-          await loadAtlas(meta.defaultProvider)
+        await loadAtlas(meta.defaultProvider, meta.repoKey)
+      } catch (error) {
+        if (request === metaLoadRef.current) {
+          setErrorStatus({ path: currentFileRef.current?.path || '', text: error instanceof Error ? error.message : String(error) })
         }
       } finally {
-        setRecheckingOllama(false)
+        if (request === metaLoadRef.current) setRecheckingOllama(false)
       }
     },
     [loadAtlas],
   )
 
   useEffect(() => {
-    void refreshMeta(true)
-    fetchUsage()
-      .then((u) => {
-        if (u.todayTokens > 0) setSessionTokens(u.todayTokens)
-      })
-      .catch(() => {})
-      fetchPrompts()
+    void refreshMeta()
+    fetchPrompts()
       .then((p) => setIsCustomPrompt(p.isCustom))
       .catch(() => {})
   }, [refreshMeta])
 
-  const cancelAnalysis = useCallback((targetPath: string, model: string) => {
-    const key = makeJobKey(model, targetPath)
-    const ac = jobControllersRef.current.get(key)
-    if (ac) {
-      ac.abort()
-      jobControllersRef.current.delete(key)
-    }
+  const updateTodayTokens = useCallback((tokens: number) => {
+    if (!Number.isFinite(tokens)) return
+    needsUsageRefresh.current = false
+    setSessionTokens(tokens)
+  }, [])
+
+  // The open modal shares its response with the top bar. Also refresh if
+  // the user closed it while clearing, and ignore older requests in flight.
+  useEffect(() => {
+    if (usageModalOpen || clearingCache || !needsUsageRefresh.current) return
+    let active = true
+    fetchUsage().then(data => {
+      if (active) updateTodayTokens(data.todayTokens)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [usageModalOpen, clearingCache, updateTodayTokens])
+
+  const cancelAnalysis = useCallback((key: string) => {
+    jobControllersRef.current.get(key)?.controller.abort()
+    jobControllersRef.current.delete(key)
     setRunningJobs((prev) => {
       if (!(key in prev)) return prev
       const next = { ...prev }
@@ -193,12 +222,13 @@ export function App() {
   }, [])
 
   const runAnalysis = useCallback(
-    async (targetPath: string, model: string, force: boolean, mode: AnalysisMode = 'overview', targetStartLine?: number) => {
-      const key = makeJobKey(model, targetPath)
-      // Only cancel an existing job for this exact file+model; other files keep running in background
-      jobControllersRef.current.get(key)?.abort()
+    async (file: JobSource, model: string, force: boolean, mode: AnalysisMode = 'overview', targetStartLine?: number) => {
+      const source = { repoKey: file.repoKey, path: file.path, fileHash: file.fileHash }
+      const targetPath = source.path
+      const key = makeJobKey(model, source)
+      jobControllersRef.current.get(key)?.controller.abort()
       const ac = new AbortController()
-      jobControllersRef.current.set(key, ac)
+      jobControllersRef.current.set(key, { ...source, controller: ac })
 
       setErrorStatus((prev) => (prev?.path === targetPath ? null : prev))
       setRunningJobs((prev) => ({
@@ -214,28 +244,24 @@ export function App() {
       let reportedTokens = 0
       try {
         await analyzeFileStream(targetPath, model, force, {
-          signal: ac.signal, mode, targetStartLine,
+          signal: ac.signal, mode, targetStartLine, version: source,
           onEvent: (evt) => {
-            if (ac.signal.aborted || jobControllersRef.current.get(key) !== ac) return
-            if ('annotation' in evt) {
-              const annotation = evt.annotation
-              if (!(evt.type === 'done' && evt.cached)) {
-                const total = annotation.usage?.total || 0
-                if (total > reportedTokens) {
-                  const delta = total - reportedTokens
-                  setSessionTokens((value) => value + delta)
-                }
-                reportedTokens = total
-              }
+            if (ac.signal.aborted || jobControllersRef.current.get(key)?.controller !== ac) return
+            const usage = evt.type === 'usage' ? evt.usage
+              : 'annotation' in evt && !(evt.type === 'done' && evt.cached) ? evt.annotation.usage : undefined
+            if (usage && usage.total > reportedTokens) {
+              const delta = usage.total - reportedTokens
+              setSessionTokens(value => value + delta)
+              reportedTokens = usage.total
             }
             // A job may finish under the previous prompt settings. Keep its
             // usage, but leave the current file and cache markers alone.
             if (revision !== promptRevisionRef.current) return
             if (providerRef.current === model && (evt.type === 'batch' || evt.type === 'done')) {
               setCachedPaths(prev => prev.has(targetPath) ? prev : new Set(prev).add(targetPath))
-              if (currentPathRef.current === targetPath) {
+              if (sameSource(currentFileRef.current, source)) {
                 const cached = evt.type === 'done' && evt.cached
-                setCurrentFile(prev => prev?.path === targetPath ? { ...prev, cached, annotation: evt.annotation } : prev)
+                setCurrentFile(prev => prev && sameSource(prev, source) ? { ...prev, cached, annotation: evt.annotation } : prev)
               }
             }
             if (evt.type === 'init') {
@@ -291,14 +317,25 @@ export function App() {
         })
       } catch (err) {
         if (ac.signal.aborted || (err as Error)?.name === 'AbortError') return
-        if (revision === promptRevisionRef.current && providerRef.current === model && currentPathRef.current === targetPath) {
+        if (revision !== promptRevisionRef.current || providerRef.current !== model ||
+          jobControllersRef.current.get(key)?.controller !== ac) return
+        if (err instanceof StaleAnalysisError) {
+          setCachedPaths(prev => {
+            if (!prev.has(targetPath)) return prev
+            const next = new Set(prev)
+            next.delete(targetPath)
+            return next
+          })
+          setCurrentFile(prev => prev && sameSource(prev, source) ? { ...prev, cached: false, annotation: null } : prev)
+        }
+        if (sameSource(currentFileRef.current, source)) {
           setErrorStatus({
             path: targetPath,
             text: `分析失败: ${err instanceof Error ? err.message : String(err)}`,
           })
         }
       } finally {
-        if (jobControllersRef.current.get(key) === ac) {
+        if (jobControllersRef.current.get(key)?.controller === ac) {
           jobControllersRef.current.delete(key)
           setRunningJobs((prev) => {
             if (!(key in prev)) return prev
@@ -320,15 +357,24 @@ export function App() {
       const request = ++fileRequestRef.current
       const recordHistory = opts.recordHistory ?? true
 
-      if (recordHistory && currentPathRef.current && currentPathRef.current !== relPath) {
-        const prevPath = currentPathRef.current
-        setFileHistory((h) => [...h.slice(-29), prevPath])
-      }
-
+      const prevPath = currentFileRef.current?.path
       setErrorStatus(null)
       try {
-        const data = await fetchFile(relPath, provider)
+        const data = await fetchFile(relPath, provider, repoKey)
         if (request !== fileRequestRef.current) return false
+        if (recordHistory && prevPath && prevPath !== relPath) setFileHistory(h => [...h.slice(-29), prevPath])
+        // A request for an older revision can still be running in the background.
+        for (const [key, job] of jobControllersRef.current) {
+          if (job.path !== data.path) continue
+          if (!sameSource(job, data)) cancelAnalysis(key)
+          else if (key === makeJobKey(provider, data)) {
+            // A fresh read may have invalidated the in-memory checkpoint even
+            // when the main file is unchanged. Wait for a verified next batch.
+            setRunningJobs(prev => prev[key]?.annotation
+              ? { ...prev, [key]: { ...prev[key], annotation: undefined } } : prev)
+          }
+        }
+        setErrorStatus(null)
         setCurrentFile(data)
         if (opts.targetSymbol || opts.targetLine) {
           setJumpTarget({ symbol: opts.targetSymbol, line: opts.targetLine, seq: request })
@@ -362,7 +408,7 @@ export function App() {
         return false
       }
     },
-    [provider],
+    [provider, repoKey, cancelAnalysis],
   )
 
   const handleToggleDir = useCallback((dirPath: string) => {
@@ -379,13 +425,18 @@ export function App() {
       fileRequestRef.current++
       atlasLoadRef.current++
       const res = await switchRepo(targetPath)
-      jobControllersRef.current.forEach((controller) => controller.abort())
+      fileRequestRef.current++
+      metaLoadRef.current++
+      setRecheckingOllama(false)
+      jobControllersRef.current.forEach(({ controller }) => controller.abort())
       jobControllersRef.current.clear()
       setRunningJobs({})
       setRootDir(res.rootDir)
+      setRepoKey(res.repoKey)
       setRepoName(res.repoName)
       setRecentRepos(res.recentRepos || [])
       setCurrentFile(null)
+      setJumpTarget(null)
       setFileHistory([])
       setTree([])
       setCachedPaths(new Set())
@@ -394,16 +445,16 @@ export function App() {
       setAtlasError('')
       setAtlasData(null)
       setCacheNotice('')
-      await loadAtlas(providerRef.current)
+      await loadAtlas(providerRef.current, res.repoKey)
     },
     [loadAtlas],
   )
 
   const reloadCurrentFile = useCallback(() => {
     fileRequestRef.current++
-    if (!currentPathRef.current) return
+    if (!currentFileRef.current) return
     setCurrentFile(prev => prev && { ...prev, cached: false, annotation: null })
-    void openFile(currentPathRef.current, { recordHistory: false })
+    void openFile(currentFileRef.current.path, { recordHistory: false })
   }, [openFile])
 
   // A provider change can come from the selector or a connection recheck.
@@ -413,7 +464,7 @@ export function App() {
     setAtlasData(null)
     setCachedPaths(new Set())
     setProvider(nextModel)
-    void loadAtlas(nextModel)
+    void loadAtlas(nextModel, repoKey)
   }
 
   const handleGoBack = useCallback(() => {
@@ -425,23 +476,32 @@ export function App() {
     })
   }, [openFile])
 
-  const handleClickImport = useCallback(
-    async (spec: string) => {
-      if (!currentPathRef.current) return
-      const resolved = await resolveImport(currentPathRef.current, spec)
-      if (resolved) void openFile(resolved)
-    },
-    [openFile],
-  )
+  const handleJump = useCallback(async (spec: string, symbol?: string) => {
+    const file = currentFileRef.current
+    if (!file) return
+    const from = file.path
+    const request = ++fileRequestRef.current
+    try {
+      const target = symbol ? await resolveSymbol(from, spec, symbol, file) : await resolveImport(from, spec, file)
+      if (request !== fileRequestRef.current) return
+      if (!target) {
+        setErrorStatus({ path: from, text: `未找到跳转目标 ${symbol || spec}` })
+      } else if (typeof target === 'string') {
+        void openFile(target)
+      } else {
+        void openFile(target.path, { targetSymbol: target.symbol, targetLine: target.line })
+      }
+    } catch (error) {
+      if (request === fileRequestRef.current) {
+        setErrorStatus({ path: from, text: `跳转失败: ${error instanceof Error ? error.message : String(error)}` })
+      }
+    }
+  }, [openFile])
 
-  const handleClickSymbol = useCallback(
-    async (spec: string, symbol: string) => {
-      if (!currentPathRef.current) return
-      const resolved = await resolveSymbol(currentPathRef.current, spec, symbol)
-      if (resolved) void openFile(resolved.path, { targetSymbol: resolved.symbol })
-    },
-    [openFile],
-  )
+  const handleAnalyzeSection = useCallback((startLine: number, force = false) => {
+    const file = currentFileRef.current
+    if (file) void runAnalysis(file, provider, force, 'section', startLine)
+  }, [provider, runAnalysis])
 
   const analyzingPaths = useMemo(() => {
     const set = new Set<string>()
@@ -451,20 +511,20 @@ export function App() {
     return set
   }, [runningJobs, provider])
 
-  const activeJob = currentFile ? runningJobs[makeJobKey(provider, currentFile.path)] : undefined
+  const activeJob = currentFile ? runningJobs[makeJobKey(provider, currentFile)] : undefined
   const effectiveFile: FileResponse | null =
     currentFile && activeJob?.annotation
       ? { ...currentFile, cached: false, annotation: activeJob.annotation }
       : currentFile
-  const isCurrentError = Boolean(currentFile && errorStatus)
+  const hasCurrentError = Boolean(currentFile && errorStatus)
   const effectiveStatusText = activeJob
     ? activeJob.statusText
-    : isCurrentError && errorStatus
-      ? errorStatus.text
+    : hasCurrentError
+      ? errorStatus!.text
       : ''
-  const effectiveStatusKind: '' | 'cached' | 'loading' | 'error' = activeJob
+  const effectiveStatusKind: '' | 'loading' | 'error' = activeJob
     ? 'loading'
-    : isCurrentError
+    : hasCurrentError
       ? 'error'
       : ''
 
@@ -481,24 +541,25 @@ export function App() {
         availableProviders={availableProviders}
         ollamaStatus={ollamaStatus}
         recommendedModel={recommendedModel}
-        onRecheckOllama={() => void refreshMeta(true)}
+        onRecheckOllama={() => void refreshMeta(repoKey)}
         onChangeProvider={handleChangeProvider}
         isCustomPrompt={isCustomPrompt}
         onOpenUsage={() => setUsageModalOpen(true)}
         onOpenPrompts={() => setPromptModalOpen(true)}
-        onGoHome={() => { fileRequestRef.current++; setErrorStatus(null); setCurrentFile(null); void loadAtlas(provider) }}
+        onGoHome={() => { fileRequestRef.current++; setErrorStatus(null); setCurrentFile(null); void loadAtlas(provider, repoKey) }}
         isHome={!currentFile}
       />
       <OllamaSetupBanner
         status={ollamaStatus}
         recommendedModel={recommendedModel}
         rechecking={recheckingOllama}
-        onRecheck={() => void refreshMeta(true)}
+        onRecheck={() => void refreshMeta(repoKey)}
       />
 
       <div className="layout">
         <FileTree
           tree={tree}
+          repoKey={repoKey}
           repoHash={atlasData?.staticInfo.repoHash}
           activePath={currentFile?.path ?? null}
           cachedPaths={cachedPaths}
@@ -510,6 +571,8 @@ export function App() {
         />
         {currentFile ? (
           <CodeReader
+            questionReset={questionReset}
+            key={JSON.stringify([currentFile.repoKey, currentFile.path, currentFile.fileHash])}
             file={effectiveFile}
             provider={provider}
             ollamaReady={ollamaStatus === 'ready'}
@@ -520,14 +583,14 @@ export function App() {
             canCancel={Boolean(activeJob)}
             canAnalyzeSection={!activeJob && ollamaStatus === 'ready'}
             analyzingStartLine={activeJob?.targetStartLine}
-            onRunGuide={(force = false) => void runAnalysis(currentFile.path, provider, force, 'overview')}
-            onRunFull={(force = false) => void runAnalysis(currentFile.path, provider, force, 'full')}
-            onAnalyzeSection={(startLine, force = false) => void runAnalysis(currentFile.path, provider, force, 'section', startLine)}
-            onCancel={() => cancelAnalysis(currentFile.path, provider)}
+            onRunGuide={(force = false) => void runAnalysis(currentFile, provider, force, 'overview')}
+            onRunFull={(force = false) => void runAnalysis(currentFile, provider, force, 'full')}
+            onAnalyzeSection={handleAnalyzeSection}
+            onCancel={() => cancelAnalysis(makeJobKey(provider, currentFile))}
             canGoBack={fileHistory.length > 0}
             onGoBack={handleGoBack}
-            onClickImport={handleClickImport}
-            onClickSymbol={handleClickSymbol}
+            onClickImport={handleJump}
+            onClickSymbol={handleJump}
             jumpTarget={jumpTarget}
             onAddTokens={(tok) => setSessionTokens((n) => n + tok)}
           />
@@ -543,12 +606,14 @@ export function App() {
       <UsageModal
         open={usageModalOpen}
         onClose={() => setUsageModalOpen(false)}
-        onOpenFile={(p) => void openFile(p)}
+        onOpenFile={(p, targetLine) => void openFile(p, { targetLine })}
+        rootDir={rootDir}
         repoName={repoName}
         clearingCache={clearingCache}
         clearDisabled={clearingCache || Object.keys(runningJobs).length > 0 || !rootDir}
         cacheNotice={cacheNotice}
         onClearCache={handleClearCache}
+        onTodayTokens={updateTodayTokens}
       />
 
       <PromptModal
@@ -562,7 +627,7 @@ export function App() {
             [key, { ...job, annotation: undefined, statusText: '正在完成旧提示词的分析…' }])))
           setCachedPaths(new Set())
           reloadCurrentFile()
-          void loadTree(providerRef.current).catch(() => {})
+          void loadTree(providerRef.current, repoKey).catch(() => {})
         }}
       />
     </div>

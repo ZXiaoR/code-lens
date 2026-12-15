@@ -68,9 +68,8 @@
 }
 .tree-symbol:hover { background: var(--brand-bg); }
 .tree-symbol code { color: var(--brand); font-size: 13px; font-weight: 600; }
-.tree-symbol span, .tree-symbol small { font-size: 12px; color: var(--ink-2); }
-.tree-symbol small { grid-column: 1 / -1; font-family: var(--font-mono); }
-.tree .facts-pager button { color: var(--ink-2); background: white; cursor: pointer; }
+.tree-symbol span { font-size: 12px; color: var(--ink-2); }
+.tree-symbol small { grid-column: 1 / -1; font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); }
 
 .tree-collapse-btn {
   width: 32px;

@@ -7,7 +7,7 @@ import { javascriptResolver } from './javascript.js'
 import { goResolver, pythonResolver, rustResolver } from './packages.js'
 import { indexedFile, readIndexed, register, type Target } from './paths.js'
 
-const supported = new Set(['javascript', 'typescript', 'vue', 'svelte', 'python', 'go', 'rust', 'java', 'kotlin'])
+const importLanguages = new Set(['javascript', 'typescript', 'vue', 'svelte', 'python', 'go', 'rust', 'java', 'kotlin'])
 
 // Resolve imports for traversal without retaining an edge list or unmatched sites.
 export function scanReferences(index: RepoIndex, entries: Iterable<string>,
@@ -24,14 +24,14 @@ export function scanReferences(index: RepoIndex, entries: Iterable<string>,
     if (!file?.language || sources.has(from) || from.endsWith('_test.go')) return
     sources.add(from)
     if (file.test) scan.tests--
-    if (!supported.has(file.language)) { scan.unsupported++; return }
     if (file.size !== null && file.size > MAX_SOURCE_BYTES) { scan.oversized++; return }
     const content = readIndexed(index, from)
     if (content === undefined) { scan.unreadable++; return }
     fingerprint.update(JSON.stringify([from, content]))
     // All non-test sources are already indexed. Only follow imports when
     // they can bring in skipped sources or a caller needs the import sites.
-    const declarations = scan.tests || onImport ? new Set<string>() : undefined
+    const supportsImports = importLanguages.has(file.language)
+    const declarations = supportsImports && (scan.tests || onImport) ? new Set<string>() : undefined
     let imports: ImportSite[]
     try {
       const symbols: FileOutlineSymbol[] = []
@@ -41,13 +41,16 @@ export function scanReferences(index: RepoIndex, entries: Iterable<string>,
       scan.unreadable++
       return
     }
-    if (declarations) for (const name of declarations) register(jvmNames, name, from)
+    if (declarations) for (const name of declarations) {
+      if (jvmNames.get(name) !== from) register(jvmNames, name, from)
+    }
     if (imports.length) pending.set(from, imports)
-    scan.scanned++
+    if (supportsImports) scan.scanned++
+    else scan.unsupported++
   }
 
-  // Index declarations before resolving JVM imports. Newly reached test-directory
-  // sources append to pending during traversal and are parsed at most once.
+  // Newly reached sources append to pending during traversal. Only the
+  // declaration pass may have inspected a skipped JVM source earlier.
   for (const from of index.sources) scanFile(from)
   for (const entry of entries) scanFile(entry)
 
@@ -66,8 +69,21 @@ export function scanReferences(index: RepoIndex, entries: Iterable<string>,
   const go = goResolver(index, new Set(goPackages.keys()))
   const rust = rustResolver(index)
 
+  let candidatesIndexed = false
   function jvm(spec: string) {
     if (spec.endsWith('.*')) return
+    if (!candidatesIndexed && scan.tests) {
+      candidatesIndexed = true
+      for (const [file, meta] of index.files) {
+        if (!meta.test || sources.has(file) || (meta.language !== 'java' && meta.language !== 'kotlin') ||
+          meta.size === null || meta.size > MAX_SOURCE_BYTES) continue
+        const content = readIndexed(index, file)
+        if (content === undefined) continue
+        const declarations = new Set<string>()
+        try { extractImports(file, content, null, declarations) } catch { continue }
+        for (const name of declarations) register(jvmNames, name, file)
+      }
+    }
     while (spec.includes('.')) {
       if (jvmNames.has(spec)) {
         const file = jvmNames.get(spec)

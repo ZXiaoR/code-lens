@@ -70,7 +70,7 @@ test('resolveSymbolTarget penetrates barrel index.ts re-exports and Python relat
     assert.deepEqual(res1, { path: 'pkg/sub/real.ts', symbol: 'RealFn' })
 
     const res2 = resolveSymbolTarget(tmp, 'pkg/app.ts', './index', 'Renamed')
-    assert.deepEqual(res2, { path: 'pkg/sub/orig.ts', symbol: 'OrigFn' })
+    assert.deepEqual(res2, { path: 'pkg/sub/orig.ts', symbol: 'OrigFn', line: 1 })
 
     // Python relative import
     fs.writeFileSync(path.join(tmp, 'pkg/main.py'), 'from .sub.helper import run\n')

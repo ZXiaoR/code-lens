@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { fetchPrompts, savePrompts } from '../api/client'
 import type { PromptConfig, PromptPreset } from '../types'
 
@@ -54,25 +54,28 @@ export function PromptModal({ open, onClose, onSaved }: PromptModalProps) {
     return () => window.removeEventListener('keydown', onKey)
   }, [open, onClose])
 
+  const presetsBySlot = useMemo(() => {
+    const build = (slot: SlotKey): PromptPreset[] => {
+      const seen = new Set<string>()
+      return presets.filter((p) => {
+        const val = p.prompts[slot]
+        if (typeof val !== 'string' || !val.trim()) return false
+        if (slot === 'overview' && p.id === 'spec') return false
+        const norm = val.trim()
+        if (seen.has(norm)) return false
+        seen.add(norm)
+        return true
+      })
+    }
+    return { block: build('block'), overview: build('overview'), ask: build('ask') }
+  }, [presets])
+
   if (!open) return null
 
-  const getSlotPresets = (slot: SlotKey): PromptPreset[] => {
-    const seen = new Set<string>()
-    return presets.filter((p) => {
-      const val = p.prompts[slot]
-      if (typeof val !== 'string' || !val.trim()) return false
-      if (slot === 'overview' && p.id === 'spec') return false
-      const norm = val.trim()
-      if (seen.has(norm)) return false
-      seen.add(norm)
-      return true
-    })
-  }
-
   const getSlotPreset = (slot: SlotKey): PromptPreset | undefined =>
-    getSlotPresets(slot).find((p) => p.prompts[slot] === draft[slot])
+    presetsBySlot[slot].find((p) => p.prompts[slot] === draft[slot])
 
-  const visiblePresets = getSlotPresets(activeSlot)
+  const visiblePresets = presetsBySlot[activeSlot]
   const activeSlotPreset = getSlotPreset(activeSlot)
   const isSlotDefault = draft[activeSlot] === defaults[activeSlot]
   const isAllDefault =

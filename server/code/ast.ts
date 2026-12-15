@@ -44,8 +44,15 @@ function parseFile(content: string, grammar: string): AstAnalysis | null {
 
 export function analyzeSourceAstSync(content: string, relPath = 'file.ts'): AstAnalysis {
   const grammar = detectGrammarForPath(relPath)
+  if (!grammar) {
+    return {
+      hasAst: false, hasErrors: false,
+      foldRanges: computeIndentFoldRanges(content.split('\n')),
+      outline: [], rawAtoms: null,
+    }
+  }
 
-  const hash = crypto.createHash('sha1').update(grammar || 'plain').update('\0').update(content).digest('hex')
+  const hash = crypto.createHash('sha1').update(grammar).update('\0').update(content).digest('hex')
   const cached = astAnalysisCache.get(hash)
   if (cached) {
     astAnalysisCache.delete(hash)
@@ -53,14 +60,14 @@ export function analyzeSourceAstSync(content: string, relPath = 'file.ts'): AstA
     return cached
   }
 
-  const result = grammar ? parseFile(content, grammar) : null
+  const result = parseFile(content, grammar)
   if (!result) return {
     hasAst: false, hasErrors: false,
     foldRanges: computeIndentFoldRanges(content.split('\n')),
     outline: [], rawAtoms: null,
   }
   // A synchronous read before warm-up must not poison later parses.
-  if (result.hasErrors && grammar && markup.has(grammar)) return result
+  if (result.hasErrors && markup.has(grammar)) return result
   if (astAnalysisCache.size >= AST_CACHE_MAX) {
     const oldestKey = astAnalysisCache.keys().next().value
     if (oldestKey) astAnalysisCache.delete(oldestKey)

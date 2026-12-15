@@ -1,6 +1,8 @@
+import fs from 'node:fs'
 import { posix as path } from 'node:path'
 import { parseConfigJson } from '../config-json.js'
-import type { RepoIndex } from '../repo-index.js'
+import { resolveSafePath, visibleFile } from '../repo-files.js'
+import { canResolveFile, type RepoIndex } from '../repo-index.js'
 import type { ImportSite } from './extract.js'
 import { ancestors, indexedFile, readIndexed, register, type Target } from './paths.js'
 
@@ -41,18 +43,11 @@ function entryStrings(value: unknown, kind: ImportSite['kind']): string[] {
   return conditions.flatMap(key => entryStrings(value[key], kind))
 }
 
-export function javascriptResolver(index: RepoIndex) {
+function configResolver(has: (file: string) => boolean, read: (file: string) => ReturnType<typeof parseConfigJson>) {
   const configs = new Map<string, Config>()
-  const packages = new Map<string, { dir: string; data: Record<string, unknown> } | null>()
-  for (const file of index.manifests) {
-    if (path.basename(file) !== 'package.json') continue
-    const data = readJson(index, file)
-    if (typeof data?.name === 'string') register(packages, data.name, { dir: path.dirname(file), data })
-  }
-
   function configFor(file: string, depth = 0): Config {
     if (configs.has(file)) return configs.get(file)!
-    const data = readJson(index, file)
+    const data = read(file)
     const dir = path.dirname(file)
     const config: Config = {}
     configs.set(file, config)
@@ -63,7 +58,7 @@ export function javascriptResolver(index: RepoIndex) {
         if (typeof parent !== 'string' || !/^\.{1,2}\//.test(parent)) continue
         const ref = path.join(dir, parent)
         const target = ref.endsWith('.json') ? ref : ref + '.json'
-        if (indexedFile(index, target)) Object.assign(config, configFor(target, depth + 1))
+        if (has(target)) Object.assign(config, configFor(target, depth + 1))
       }
     }
     // Patterns inherited via extends are relative to the config that declared them.
@@ -79,7 +74,7 @@ export function javascriptResolver(index: RepoIndex) {
         if (typeof ref?.path !== 'string' || path.isAbsolute(ref.path)) continue
         const target = path.join(dir, ref.path)
         const file = target.endsWith('.json') ? target : path.join(target, 'tsconfig.json')
-        if (index.files.has(file)) config.references.push(file)
+        if (has(file)) config.references.push(file)
       }
     }
     const options = data?.compilerOptions
@@ -121,7 +116,7 @@ export function javascriptResolver(index: RepoIndex) {
       for (const child of config.references || []) visit(child, depth + 1)
     }
     for (const dir of ancestors(source)) {
-      const file = ['tsconfig.json', 'jsconfig.json'].map(n => path.join(dir, n)).find(n => index.files.has(n))
+      const file = ['tsconfig.json', 'jsconfig.json'].map(n => path.join(dir, n)).find(n => has(n))
       if (!file) continue
       // A standalone config also governs its transitively imported sources.
       const nearest = configFor(file)
@@ -139,29 +134,45 @@ export function javascriptResolver(index: RepoIndex) {
     return selected
   }
 
+  return sourceConfig
+}
+
+function configuredTarget<T>(config: Config | undefined, spec: string, candidate: (base: string) => T | undefined) {
+  if (config) {
+    const { paths, base } = config
+    if (paths) {
+      const match = matchKey([...paths.keys()], spec)
+      if (match) {
+        for (const pattern of paths.get(match.key)!) {
+          // baseUrl may come from another base config or be overridden by the child.
+          const result = candidate(path.join(base ?? config.pathsDir!, pattern.replace('*', () => match.wildcard)))
+          if (result) return result
+        }
+      }
+    }
+    if (base) {
+      const result = candidate(path.join(base, spec))
+      if (result) return result
+    }
+  }
+}
+
+export function javascriptResolver(index: RepoIndex) {
+  const sourceConfig = configResolver(file => index.files.has(file), file => readJson(index, file))
+  const packages = new Map<string, { dir: string; data: Record<string, unknown> } | null>()
+  for (const file of index.manifests) {
+    if (path.basename(file) !== 'package.json') continue
+    const data = readJson(index, file)
+    if (typeof data?.name === 'string') register(packages, data.name, { dir: path.dirname(file), data })
+  }
+
   const candidate = (base: string) => javascriptCandidate(base, file => indexedFile(index, file), dir => index.directories.has(dir))
 
   return (file: string, { spec, kind }: ImportSite): Target | undefined => {
     if (spec.startsWith('.') && /^\.{1,2}(?:\/|$)/.test(spec)) return candidate(path.join(path.dirname(file), spec))
     if (path.isAbsolute(spec) || spec.includes('\\') || spec.startsWith('node:')) return
-    const config = sourceConfig(file)
-    if (config) {
-      const { paths, base } = config
-      if (paths) {
-        const match = matchKey([...paths.keys()], spec)
-        if (match) {
-          for (const pattern of paths.get(match.key)!) {
-            // baseUrl may come from another base config or be overridden by the child.
-            const result = candidate(path.join(base ?? config.pathsDir!, pattern.replace('*', () => match.wildcard)))
-            if (result) return result
-          }
-        }
-      }
-      if (base) {
-        const result = candidate(path.join(base, spec))
-        if (result) return result
-      }
-    }
+    const configured = configuredTarget(sourceConfig(file), spec, candidate)
+    if (configured) return configured
     const parts = spec.split('/')
     const name = parts.splice(0, spec.startsWith('@') ? 2 : 1).join('/')
     const pkg = packages.get(name)
@@ -193,7 +204,7 @@ export function javascriptResolver(index: RepoIndex) {
   }
 }
 
-export function javascriptCandidate<T>(base: string, find: (file: string) => T | undefined, directory: (dir: string) => boolean): T | undefined {
+function javascriptCandidate<T>(base: string, find: (file: string) => T | undefined, directory: (dir: string) => boolean): T | undefined {
   const exact = find(base)
   if (exact) return exact
   const ext = path.extname(base)
@@ -212,5 +223,41 @@ export function javascriptCandidate<T>(base: string, find: (file: string) => T |
       const found = find(path.join(base, 'index' + suffix))
       if (found) return found
     }
+  }
+}
+
+// A fresh resolver per checkpoint observes config edits, new candidates and
+// changed extension priority without indexing unrelated workspace files.
+export function javascriptPaths(rootDir: string) {
+  const seen = new Map<string, string | null>()
+  const files = new Map<string, string | undefined>()
+  function lookup(file: string) {
+    if (!files.has(file)) files.set(file, visibleFile(rootDir, file))
+    return files.get(file)
+  }
+  const sourceConfig = configResolver(file => Boolean(lookup(file)), file => {
+    if (!canResolveFile(file)) return
+    const full = lookup(file)
+    try { return full && parseConfigJson(fs.readFileSync(full, 'utf8')) } catch { return }
+  })
+  function stat(file: string) {
+    const full = resolveSafePath(rootDir, file)
+    try { return full ? fs.lstatSync(full, { throwIfNoEntry: false }) : undefined } catch { return }
+  }
+  const directory = (dir: string) => Boolean(stat(dir)?.isDirectory())
+  return (from: string, spec: string) => {
+    const key = JSON.stringify([from, spec])
+    if (seen.has(key)) return seen.get(key)!
+    let candidate: string | undefined
+    if (/^\.{1,2}\//.test(spec)) {
+      candidate = javascriptCandidate(path.join(path.dirname(from), spec),
+        file => stat(file)?.isFile() ? file : undefined, directory)
+    } else if (/^[@~]\//.test(spec) && !spec.includes('\\') && !path.isAbsolute(from)) {
+      candidate = configuredTarget(sourceConfig(from), spec, base =>
+        javascriptCandidate(base, file => lookup(file) && canResolveFile(file) ? file : undefined, directory))
+    }
+    const result = candidate && resolveSafePath(rootDir, candidate) ? candidate : null
+    seen.set(key, result)
+    return result
   }
 }

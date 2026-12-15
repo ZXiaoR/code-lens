@@ -6,37 +6,47 @@ import type { UsageResponse } from '../types'
 interface UsageModalProps {
   open: boolean
   onClose: () => void
-  onOpenFile: (relPath: string) => void
+  onOpenFile: (relPath: string, targetLine?: number) => void
+  rootDir: string
   repoName?: string
   clearingCache?: boolean
   clearDisabled?: boolean
   cacheNotice?: string
   onClearCache?: () => void
+  onTodayTokens?: (tokens: number) => void
 }
 
 export function UsageModal({
   open,
   onClose,
   onOpenFile,
+  rootDir,
   repoName,
   clearingCache = false,
   clearDisabled = false,
   cacheNotice = '',
   onClearCache,
+  onTodayTokens,
 }: UsageModalProps) {
   const [data, setData] = useState<UsageResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [expandedPrompt, setExpandedPrompt] = useState<Set<number>>(new Set())
 
   useEffect(() => {
-    if (!open) return
+    if (!open || clearingCache) return
+    let active = true
     setData(null)
     setError(null)
     setExpandedPrompt(new Set())
     fetchUsage()
-      .then(setData)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-  }, [open])
+      .then(result => {
+        if (!active) return
+        setData(result)
+        onTodayTokens?.(result.todayTokens)
+      })
+      .catch((err) => { if (active) setError(err instanceof Error ? err.message : String(err)) })
+    return () => { active = false }
+  }, [open, clearingCache, rootDir, onTodayTokens])
 
   if (!open) return null
 
@@ -63,7 +73,7 @@ export function UsageModal({
                 type="button"
                 className="btn btn-clear-cache"
                 disabled={clearDisabled}
-                title={clearDisabled && !clearingCache ? '请等待当前分析完成或先停止生成' : '清除当前项目所有模型的导览和文件分析缓存，保留设置与用量记录'}
+                title={clearDisabled && !clearingCache ? '请等待当前分析完成或先停止生成' : '清除当前项目的分析缓存、全部用量记录和统计'}
                 onClick={onClearCache}
               >
                 {clearingCache ? '清除中…' : `清除项目缓存${repoName ? ` (${repoName})` : ''}`}
@@ -76,18 +86,19 @@ export function UsageModal({
         </div>
 
         <div className="modal-body">
+          {onClearCache && <p className="usage-cache-notice">清除项目缓存会永久删除当前项目的全部用量记录，包括提示词、源码片段和追问，并重新计算统计。没有路径标识的旧记录按项目名删除，同名项目的旧记录也会被清除。</p>}
           {cacheNotice && <p className="usage-cache-notice" role="status">{cacheNotice}</p>}
           {error && <p style={{ color: '#e11d48' }}>读取失败: {error}</p>}
           {!error && !data && <p>加载中...</p>}
-          {data && (
+          {data && !clearingCache && (
             <>
               <div className="usage-stats">
                 <div className="stat-box">
-                  <div className="stat-label">今日消耗</div>
+                  <div className="stat-label">今日消耗（所有项目）</div>
                   <div className="stat-val">{data.todayTokens.toLocaleString()} tokens</div>
                 </div>
                 <div className="stat-box">
-                  <div className="stat-label">累计消耗（全部记录）</div>
+                  <div className="stat-label">累计消耗（所有项目）</div>
                   <div className="stat-val">{data.totalTokens.toLocaleString()} tokens</div>
                 </div>
                 <div className="stat-box">
@@ -97,7 +108,7 @@ export function UsageModal({
               </div>
 
               <p style={{ fontSize: '0.84rem', color: '#64748b' }}>
-                共 {data.totalCalls.toLocaleString()} 次调用，下方显示最近 200 条记录；今日按本机日期统计。
+                所有项目共 {data.totalCalls.toLocaleString()} 条用量记录，显示最近 200 条。今日按本机日期统计。
               </p>
               <div className="usage-list">
                 {data.entries.length === 0 ? (
@@ -114,22 +125,28 @@ export function UsageModal({
                       : ''
                     const isPromptOpen = expandedPrompt.has(idx)
                     // Older usage records stored project-level labels in the path field.
-                    const projectLabel = /^(?:\((?:全局架构导览|项目架构图)\)$|\((?:模块导览|源码主线)\) )/.test(entry.path)
+                    const projectLabel = !entry.repoKey && /^(?:\((?:全局架构导览|项目架构图)\)$|\((?:模块导览|源码主线)\) )/.test(entry.path)
+                    const legacy = !entry.repoKey && typeof entry.path === 'string' && entry.path.match(/^(.+) \(追问 L(\d+)-L\d+\)$/)
+                    const file = legacy ? legacy[1] : entry.path
+                    const line = legacy ? Number(legacy[2]) : entry.startLine
+                    const label = entry.startLine ? `${file} (追问 L${entry.startLine}-L${entry.endLine})` : entry.path
+                    const otherRepo = (data.currentRepo && data.currentRepo.rootDir !== rootDir) ||
+                      (entry.repoKey ? entry.repoKey !== data.currentRepo?.key : entry.repo && entry.repo !== repoName)
 
                     return (
                       <div key={`${entry.ts}-${idx}`} className="usage-row">
                         <div className="usage-row-top">
-                          {projectLabel ? (
-                            <strong>{entry.path}</strong>
+                          {projectLabel || otherRepo ? (
+                            <strong>{otherRepo && `${entry.repo} / `}{label}</strong>
                           ) : <button
                             type="button"
                             className="usage-file"
                             onClick={() => {
                               onClose()
-                              onOpenFile(entry.path)
+                              onOpenFile(file, line)
                             }}
                           >
-                            {entry.path}
+                            {label}
                           </button>}
                           <div className="usage-meta">
                             <span>{entry.provider}</span>

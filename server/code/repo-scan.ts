@@ -107,13 +107,12 @@ function scanPackages(index: RepoIndex) {
       if (packageDirs.has(dir)) continue
       packageDirs.add(dir)
       let pkgName = dir
-      let desc = rel.endsWith('go.mod') ? 'Go 子模块' : ''
+      let desc = ''
       if (rel.endsWith('/Cargo.toml')) {
-        desc = 'Rust Crate'
         try {
           const rawToml = fs.readFileSync(path.join(rootDir, rel), 'utf-8')
           pkgName = parseTomlPackageField(rawToml, 'package', 'name') || dir
-          desc = parseTomlPackageField(rawToml, 'package', 'description').slice(0, 140) || desc
+          desc = parseTomlPackageField(rawToml, 'package', 'description').slice(0, 140)
         } catch {}
         for (const rsEntry of [`${dir}/src/lib.rs`, `${dir}/src/main.rs`]) {
           if (index.files.has(rsEntry)) declared.add(rsEntry)
@@ -278,7 +277,7 @@ function summarize(
   let summary = cleanReadmeParagraphs(rawReadme, true) || manifestDesc
   if (!summary && subPackages.length >= 2) {
     const describedPkgs = subPackages
-      .filter(sp => sp.description && sp.description !== 'Go 子模块' && sp.description !== 'Rust Crate' && !AUXILIARY_SOURCE.test(sp.dir))
+      .filter(sp => sp.description && !AUXILIARY_SOURCE.test(sp.dir))
       .sort((a, b) => b.internalDeps.length - a.internalDeps.length || a.dir.localeCompare(b.dir))
       .map(sp => ({
         name: !sp.pkgName.startsWith('@') && sp.pkgName.length <= 24 ? sp.pkgName : path.posix.basename(sp.dir),

@@ -2,15 +2,15 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { TreeNode } from '../../shared/api.js'
-import { scanTree } from './tree.js'
+import { scanTree } from './repo-files.js'
+import { detectGrammarForPath, getLoadedGrammar, warmAstForPath } from './ast/grammar.js'
 
 export const MAX_SOURCE_BYTES = 512 * 1024
 
-const LANGUAGES = new Map([
-  ['.ts', 'typescript'], ['.tsx', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
-  ['.js', 'javascript'], ['.jsx', 'javascript'], ['.mjs', 'javascript'], ['.cjs', 'javascript'],
-  ['.go', 'go'], ['.py', 'python'], ['.rs', 'rust'], ['.java', 'java'], ['.kt', 'kotlin'],
-  ['.vue', 'vue'], ['.svelte', 'svelte'],
+const sourceGrammars = new Set([
+  'typescript', 'tsx', 'javascript', 'go', 'python', 'rust', 'java', 'kotlin', 'vue', 'svelte',
+  'c', 'cpp', 'c_sharp', 'ruby', 'php', 'swift', 'scala', 'dart', 'lua', 'zig', 'elixir',
+  'ocaml', 'solidity', 'bash',
 ])
 const MANIFESTS = new Set(['package.json', 'Cargo.toml', 'go.mod', 'pyproject.toml'])
 const TEST_DIR = /(?:^|\/)(?:tests?|[\w.-]+[-_]tests|__tests__|fixtures?|e2e)(?:\/|$)/i
@@ -20,7 +20,25 @@ function isTestFile(file: string): boolean {
 }
 
 function sourceLanguage(file: string): string | undefined {
-  return LANGUAGES.get(path.posix.extname(file).toLowerCase())
+  const grammar = detectGrammarForPath(file)
+  if (!grammar || !sourceGrammars.has(grammar)) return
+  return grammar === 'tsx' ? 'typescript' : grammar
+}
+
+// An explicit import can name source code under tests, but fixture metadata
+// cannot configure workspace resolution.
+export function canResolveFile(file: string) {
+  return !isTestFile(file) || Boolean(sourceLanguage(file))
+}
+
+// Reuse the reader's lazy grammars. Component scripts use the preloaded TS parser.
+export async function warmRepoGrammars(index: RepoIndex) {
+  const missing = new Map<string, string>()
+  for (const [file, { language, size }] of index.files) {
+    if (!language || language === 'vue' || language === 'svelte' || size === null || size > MAX_SOURCE_BYTES) continue
+    if (!getLoadedGrammar(language)) missing.set(language, file)
+  }
+  await Promise.all([...missing.values()].map(warmAstForPath))
 }
 
 interface IndexedFile {

@@ -1,14 +1,11 @@
 import type { AnalysisContext, BatchPayload, DependencyDefinition } from './types.js'
 import type { AstContext, SourceBlock } from '../code/types.js'
-import type { DependencyFile } from '../storage/cache.js'
+import { hashContent, type DependencyFile } from '../storage/cache.js'
 import type { GuideEvidence } from '../../shared/api.js'
-import crypto from 'node:crypto'
 import { analyzeSourceAstSync, warmAstForPath } from '../code/ast.js'
 import { formatNumberedBlock } from '../code/chunker.js'
 import { dependencyReader } from '../code/references/dependencies.js'
-
 import { estimateTokens, ContextBudgetError, DEFAULT_CONTEXT_BUDGET } from '../llm/budget.js'
-export { estimateTokens, ContextBudgetError } from '../llm/budget.js'
 
 export const ANALYSIS_PROFILE = Object.freeze({
   ...DEFAULT_CONTEXT_BUDGET, maxNumCtx: 32768, inputTarget: 10500,
@@ -16,7 +13,6 @@ export const ANALYSIS_PROFILE = Object.freeze({
   standaloneSourceTokens: 1800, batchSourceTokens: 3600,
 })
 
-const hash = (content) => crypto.createHash('sha256').update(content).digest('hex').slice(0, 16)
 const numbered = (code, start) => code.split('\n').map((line, i) => `L${start + i}| ${line}`).join('\n')
 const defKey = (def: DependencyDefinition) => `${def.path}:${def.startLine}:${def.endLine}`
 
@@ -28,7 +24,7 @@ export async function prepareAnalysisContext({ rootDir, relPath, content, blocks
   const dependencies: AnalysisContext['dependencies'] = new Map()
   const files = new Map<string, DependencyDefinition | null>()
   const manifest = new Map<string, DependencyFile>()
-  const reader = rootDir ? dependencyReader(rootDir, (file, source) => manifest.set(file, { path: file, hash: hash(source) })) : undefined
+  const reader = rootDir ? dependencyReader(rootDir, (file, source) => manifest.set(file, { path: file, hash: hashContent(source) })) : undefined
   const definitions = new Map<string, typeof facts.definitions>()
   for (const def of facts.definitions) {
     if (!definitions.has(def.name)) definitions.set(def.name, [])
@@ -149,7 +145,10 @@ export function buildSourceContext(bundle: AnalysisContext, batch: SourceBlock[]
   for (const code of enclosures) {
     if (mode !== 'full-file') addOptional(`\n\n【外层声明开头，仅用于定位】\n${code}`)
   }
-  for (const def of [...defs.values()].sort((a, b) => estimateTokens(a.code) - estimateTokens(b.code))) {
+  const sortedDefs = [...defs.values()]
+    .map((def) => ({ def, tokens: estimateTokens(def.code) }))
+    .sort((a, b) => a.tokens - b.tokens)
+  for (const { def } of sortedDefs) {
     const title = `${def.path}:L${def.startLine}-L${def.endLine} ${def.name}${def.via && def.via !== def.name ? `（本地名 ${def.via}）` : ''}`
     const binding = def.via ? `已解析绑定：目标源码中的 ${def.via} 对应 ${def.path} 的 ${def.name}，其实际实现如下。\n${def.importSource || ''}\n` : ''
     const label = def.candidate ? '同名候选，未确认绑定，不能推断调用关系' : '直接引用的定义'
@@ -168,33 +167,49 @@ export function buildSourceContext(bundle: AnalysisContext, batch: SourceBlock[]
 export function planAnalysisBatches(bundle: AnalysisContext, llmBlocks: SourceBlock[], system: string, profile = ANALYSIS_PROFILE): BatchPayload[] {
   const batches: BatchPayload[] = []
   let pending: SourceBlock[] = []
-  const flush = () => { if (pending.length) batches.push(buildSourceContext(bundle, pending, system, profile)); pending = [] }
-  const scope = (block) => block.parentGroup?.id || 'top-level'
-  const complexity = (block) => bundle.complexity?.get(block.id) || { branches: 0, depth: 0 }
-  const outputCost = (block) => {
-    const { branches } = complexity(block)
-    return 260 + Math.min(900, estimateTokens(block.code) * 0.35) + Math.min(480, branches * 30)
+  let pendingPayload: BatchPayload | null = null
+  let pendingSourceTokens = 0
+  let pendingOutputCost = 0
+  const flush = () => {
+    if (pendingPayload) batches.push(pendingPayload)
+    pending = []
+    pendingPayload = null
+    pendingSourceTokens = 0
+    pendingOutputCost = 0
   }
+  const scope = (block: SourceBlock) => block.parentGroup?.id || 'top-level'
+  const complexity = (block: SourceBlock) => bundle.complexity?.get(block.id) || { branches: 0, depth: 0 }
   for (const block of llmBlocks) {
     const size = estimateTokens(block.code)
     const { branches, depth } = complexity(block)
+    const cost = 260 + Math.min(900, size * 0.35) + Math.min(480, branches * 30)
     const complex = size > profile.standaloneSourceTokens ||
       (branches >= 12 && depth >= 3) || (size > 1000 && branches >= 8)
     if (pending.length && (scope(block) !== scope(pending[0]) ||
-      pending.reduce((n, b) => n + estimateTokens(b.code), size) > profile.batchSourceTokens ||
-      pending.reduce((n, b) => n + outputCost(b), outputCost(block)) > profile.outputTokens)) flush()
-    if (complex) flush()
-    if (complex) batches.push(buildSourceContext(bundle, [block], system, profile))
-    else {
-      // A group must fit ordinary context. The 32K escape hatch is reserved for
-      // a single large unit, not a reason to pack more methods together.
-      try {
-        const candidate = buildSourceContext(bundle, [...pending, block], system, profile)
-        if (candidate.numCtx > profile.numCtx && pending.length) flush()
-      }
-      catch (err) { if (!(err instanceof ContextBudgetError) || !pending.length) throw err; flush() }
-      pending.push(block)
+      pendingSourceTokens + size > profile.batchSourceTokens ||
+      pendingOutputCost + cost > profile.outputTokens)) flush()
+    if (complex) {
+      flush()
+      batches.push(buildSourceContext(bundle, [block], system, profile))
+      continue
     }
+    // A group must fit ordinary context. The 32K escape hatch is reserved for
+    // a single large unit, not a reason to pack more methods together.
+    let candidate: BatchPayload | null = null
+    try {
+      candidate = buildSourceContext(bundle, [...pending, block], system, profile)
+      if (candidate.numCtx > profile.numCtx && pending.length) {
+        flush()
+        candidate = null
+      }
+    } catch (err) {
+      if (!(err instanceof ContextBudgetError) || !pending.length) throw err
+      flush()
+    }
+    pendingPayload = candidate ?? buildSourceContext(bundle, [block], system, profile)
+    pending.push(block)
+    pendingSourceTokens += size
+    pendingOutputCost += cost
   }
   flush()
   return batches
@@ -203,14 +218,15 @@ export function planAnalysisBatches(bundle: AnalysisContext, llmBlocks: SourceBl
 export function packEvidence(items: string[], prompt: string, limit: number = ANALYSIS_PROFILE.inputTarget): string[][] {
   const groups: string[][] = []
   let current: string[] = []
-  let tokens = estimateTokens(prompt) + 256
+  const baseTokens = estimateTokens(prompt) + 256
+  let tokens = baseTokens
   for (const item of items) {
     const cost = estimateTokens(item) + 8
-    if (cost + estimateTokens(prompt) + 256 > limit) throw new ContextBudgetError('单条精读证据超过概览预算，无法完整汇总')
+    if (cost + baseTokens > limit) throw new ContextBudgetError('单条精读证据超过概览预算，无法完整汇总')
     if (tokens + cost > limit && current.length) {
       groups.push(current)
       current = []
-      tokens = estimateTokens(prompt) + 256
+      tokens = baseTokens
     }
     current.push(item)
     tokens += cost

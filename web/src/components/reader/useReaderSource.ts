@@ -18,8 +18,8 @@ export function useReaderSource(file: FileResponse | null) {
     return () => { active = false }
   }, [language, regions, loaded])
   const symbolIndex = useMemo(
-    () => (file ? extractFileSymbols(file.content, file.outline) : null),
-    [file?.content, file?.outline],
+    () => (file ? extractFileSymbols(file.content, file.outline, language, file.symbolLinks) : null),
+    [file?.content, file?.outline, language, file?.symbolLinks],
   )
   const highlightedLines = useMemo(
     () => {

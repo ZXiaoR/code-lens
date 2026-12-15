@@ -8,6 +8,7 @@ export function extractContextMetadata(root: Node, grammar: string): AstContext 
   const definitions: AstDefinition[] = []
   const references: AstReference[] = []
   const script = ['javascript', 'typescript', 'tsx'].includes(grammar)
+  const symbolLinks: AstContext['symbolLinks'] = script ? [] : undefined
   const bindings = script && !root.hasError ? indexBindings(root) : undefined
   const exports: AstContext['exports'] = []
   for (const [name, target] of bindings?.exposed ?? []) {
@@ -37,7 +38,7 @@ export function extractContextMetadata(root: Node, grammar: string): AstContext 
       const sourceNode = node.type === 'variable_declarator' && parentNode &&
         ['lexical_declaration', 'variable_declaration'].includes(parentNode.type) ? parentNode : node
       if (name) definitions.push({ name, startLine: nodeStartLine(sourceNode), endLine: nodeEndLine(sourceNode),
-        owner, functionStart: fn, type: node.type })
+        owner, functionStart: fn })
     }
     const nextFn = functions.has(node.type) ? nodeStartLine(node) : fn
     if (['identifier', 'shorthand_property_identifier', 'type_identifier', 'property_identifier'].includes(node.type)) {
@@ -58,6 +59,15 @@ export function extractContextMetadata(root: Node, grammar: string): AstContext 
         } else if (binding && !member) {
           ref.bindingLine = binding.line
         }
+        if (symbolLinks && bindings) {
+          const position = { line: ref.line, column: node.startPosition.column, name: ref.name }
+          if (ref.imported && /^(?:\.{1,2}|@|~)\//.test(ref.imported.spec)) {
+            symbolLinks.push({ ...position, spec: ref.imported.spec, symbol: ref.imported.imported })
+          } else if (!member) {
+            const targetLine = ref.bindingLine ?? bindings.parameterLine(node)
+            if (targetLine && targetLine !== ref.line) symbolLinks.push({ ...position, targetLine })
+          }
+        }
         // Unbound JS identifiers (including shadowed names and type-only imports)
         // never fall through to name matching. Other grammars only supply hints.
         if (!script || ref.imported || ref.bindingLine || receiver === 'this') references.push(ref)
@@ -66,5 +76,5 @@ export function extractContextMetadata(root: Node, grammar: string): AstContext 
     for (const child of node.namedChildren) if (child) walk(child, nextOwner, nextFn, depth)
   }
   walk(root)
-  return { definitions, references, exports, controlFlow }
+  return { definitions, references, exports, controlFlow, symbolLinks }
 }

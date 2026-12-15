@@ -3,7 +3,7 @@ import { askAboutBlock } from '../../api/client'
 import type { CodeSegment, FileResponse } from '../../types'
 import type { QaItem } from '../MarginaliaCard'
 
-export function useReaderQuestions(file: FileResponse | null, provider: string, onAddTokens: (tokens: number) => void) {
+export function useReaderQuestions(file: FileResponse | null, provider: string, onAddTokens: (tokens: number) => void, reset = 0) {
   const [openAskKey, setOpenAskKey] = useState<string | null>(null)
   const [askInput, setAskInput] = useState('')
   const [askingKey, setAskingKey] = useState<string | null>(null)
@@ -16,7 +16,7 @@ export function useReaderQuestions(file: FileResponse | null, provider: string, 
   useEffect(() => {
     cancelAsk()
     return () => { askControllerRef.current?.abort() }
-  }, [file?.path, provider, cancelAsk])
+  }, [file?.repoKey, file?.path, file?.fileHash, reset, provider, cancelAsk])
   const [qaBySeg, setQaBySeg] = useState<Record<string, QaItem[]>>({})
   const handleSubmitAsk = async (e: FormEvent, seg: CodeSegment, segKey: string) => {
     e.preventDefault()
@@ -30,6 +30,8 @@ export function useReaderQuestions(file: FileResponse | null, provider: string, 
     try {
       const res = await askAboutBlock({
         path: file.path,
+        repoKey: file.repoKey,
+        fileHash: file.fileHash,
         startLine: seg.startLine,
         endLine: seg.endLine,
         blockTitle: seg.title,
@@ -65,6 +67,6 @@ export function useReaderQuestions(file: FileResponse | null, provider: string, 
     setOpenAskKey(null)
     setAskInput('')
     setQaBySeg({})
-  }, [file?.path])
+  }, [file?.repoKey, file?.path, file?.fileHash, reset])
   return { openAskKey, setOpenAskKey, askInput, setAskInput, askingKey, qaBySeg, cancelAsk, handleSubmitAsk }
 }

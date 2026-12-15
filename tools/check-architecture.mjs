@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 const requireWeb = createRequire(new URL('../web/package.json', import.meta.url))
 const ts = requireWeb('typescript')
 const builtins = new Set(builtinModules.flatMap(name => [name, `node:${name}`]))
-export const ALLOWED_DEPENDENCIES = {
+const ALLOWED_DEPENDENCIES = {
   bin: ['bin', 'cli'],
   cli: ['cli', 'dev', 'http', 'shared'],
   dev: ['dev', 'cli', 'http', 'shared'],

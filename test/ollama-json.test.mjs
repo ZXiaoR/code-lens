@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ModelOutputError, requestOllamaJson } from '../server/llm/ollama-json.ts'
+import { ModelOutputError } from '../server/llm/ollama-client.ts'
+import { requestOllamaJson } from '../server/llm/ollama-json.ts'
 import { analyzeFileWithOllama } from '../server/analysis/file-pipeline.ts'
 
 const options = {
@@ -116,11 +117,10 @@ test('file analysis reads source first, splits failed groups, and summarizes onl
   assert.ok(result.segments.every((segment) => segment.note.startsWith('说明')))
   assert.ok(events.findIndex((event) => event.type === 'summarizing') > events.findLastIndex((event) => event.type === 'batch'))
   assert.equal(result.usage.total, requests.length * 30)
-  assert.equal(result.analysisVersion, 3)
+  assert.equal(result.analysisVersion, 5)
 })
 
 test('large evidence sets are summarized hierarchically without dropping chapters', async (t) => {
-  let blockCalls = 0
   const completedIds = new Set()
   let summaryCalls = 0
   const evidenceSources = new Set()
@@ -128,7 +128,6 @@ test('large evidence sets are summarized hierarchically without dropping chapter
     const user = JSON.parse(init.body).messages[1].content
     const ids = user.match(/仅输出区块 id 为 \[([\d, ]+)\]/)?.[1].split(',').map(Number)
     if (ids) {
-      blockCalls++
       ids.forEach((id) => completedIds.add(id))
       return response(JSON.stringify({ blocks: ids.map((id) => ({
         id, title: `章节 ${id}`, role: '根据输入改变状态。'.repeat(300), why: '',

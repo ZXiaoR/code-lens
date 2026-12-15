@@ -38,7 +38,7 @@ test('streaming API summarizes last, reuses cache, and invalidates changes in im
       const base = 'http://127.0.0.1:' + server.address().port
       const checkMarkers = async expected => {
         const tree = await originalFetch(base + '/api/tree').then(res => res.json())
-        const home = await originalFetch(base + '/api/atlas?includeTree=1&view=home').then(res => res.json())
+        const home = await originalFetch(base + '/api/atlas?includeTree=1').then(res => res.json())
         assert.deepEqual(tree.cachedPaths, expected)
         assert.deepEqual(home.fileTree.cachedPaths, expected)
       }

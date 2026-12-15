@@ -1,16 +1,16 @@
 import type { Node } from 'web-tree-sitter'
 import { describe } from './declarations.js'
-import type { OutlineSymbol } from '../types.js'
+import type { FileOutlineSymbol } from '../../../shared/api.js'
 import { nodeStartLine, getDeclarationName, CLASS_LIKE_TYPES, FUNCTION_LIKE_TYPES, STRUCT_OR_ENUM_TYPES, TYPE_LIKE_TYPES } from './nodes.js'
 
-export function extractOutlineFromTree(rootNode: Node, mode: 'reader' | 'identifiers' = 'reader', grammar = ''): OutlineSymbol[] {
-  const outline: OutlineSymbol[] = []
+export function extractOutlineFromTree(rootNode: Node, mode: 'reader' | 'identifiers' = 'reader', grammar = ''): FileOutlineSymbol[] {
+  const outline: FileOutlineSymbol[] = []
   const seenKey = new Set()
 
   // Reader labels may be shortened. The repository index needs the literal identifier.
-  const pushSym = (node: Node, kind: OutlineSymbol['kind'], label?: string | null) => {
+  const pushSym = (node: Node, kind: FileOutlineSymbol['kind'], label?: string | null) => {
     const line = nodeStartLine(node)
-    const name = mode === 'reader' ? label ?? getDeclarationName(node) : node.childForFieldName('name')?.text
+    const name = label ?? getDeclarationName(node)
     if (!name || (mode === 'identifiers' && (name.length > 128 || !/^[_#$\p{ID_Start}][_$\p{ID_Continue}]*$/u.test(name)))) return
     const key = `${kind}:${name}:${line}`
     if (seenKey.has(key)) return
@@ -21,7 +21,7 @@ export function extractOutlineFromTree(rootNode: Node, mode: 'reader' | 'identif
   const walk = (node, depth) => {
     const type = node.type
 
-    if (mode === 'reader' && ['dart', 'elixir', 'ocaml', 'ruby'].includes(grammar)) {
+    if (['dart', 'elixir', 'ocaml', 'ruby'].includes(grammar)) {
       const decl = describe(node, grammar)
       if (decl.kind === 'function') {
         pushSym(node, 'fn', decl.name)
@@ -71,8 +71,8 @@ export function extractOutlineFromTree(rootNode: Node, mode: 'reader' | 'identif
       type === 'lexical_declaration' ||
       type === 'variable_declaration' ||
       CLASS_LIKE_TYPES.has(type) ||
-      (mode === 'reader' && ['namespace_definition', 'namespace_declaration', 'template_body',
-        'contract_body', 'body_statement', 'do_block', 'field_declaration_list'].includes(type)) ||
+      ['namespace_definition', 'namespace_declaration', 'template_body',
+        'contract_body', 'body_statement', 'do_block', 'field_declaration_list'].includes(type) ||
       type === 'class_body' ||
       type === 'declaration_list' ||
       type === 'block' ||

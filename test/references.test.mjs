@@ -81,6 +81,22 @@ test('TS scoped aliases, JSONC inheritance, ESM and CJS retain line evidence wit
   assert.deepEqual(graph.edges.find(e => e.from === 'server/main.cts').evidence.map(e => e.kind), ['type_import'])
 })
 
+test('CommonJS calls only follow unshadowed require bindings', t => {
+  for (const entry of ['boot.js', 'worker.ts']) {
+    const { targets } = fixture(t, {
+      [entry]: [
+        'function load(require) { return require("./test/masked") }',
+        'const read = ({ require }) => require("./test/masked")',
+        '{ require("./test/masked"); const require = custom }',
+        'function other(loader) { return require("./test/visible") }',
+        'require("./test/outside")',
+      ].join('\n'),
+      'test/masked.ts': '', 'test/visible.ts': '', 'test/outside.ts': '',
+    })
+    assert.deepEqual(targets(entry), ['test/outside.ts', 'test/visible.ts'])
+  }
+})
+
 test('workspace exports, package-only targets and declarations stay distinct, duplicate names are not guessed', t => {
   const { graph, targets } = fixture(t, {
     'packages/cli/package.json': { name: 'cli', dependencies: { '@app/unused': '*', '@app/core': '*' } },

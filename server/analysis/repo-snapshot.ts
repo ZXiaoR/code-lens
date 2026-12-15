@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildRepoIndex, type RepoIndex } from '../code/repo-index.js'
+import { buildRepoIndex, warmRepoGrammars, type RepoIndex } from '../code/repo-index.js'
 import { scanRepoStatic } from '../code/repo-scan.js'
 
 function analyze(index: RepoIndex) {
@@ -18,6 +18,7 @@ type Snapshot = ReturnType<typeof analyze>
 export function createRepoSnapshots() {
   let current: Snapshot | undefined
   let stopWatching: (() => void) | undefined
+  let revision = 0
 
   // Share one validated index across a short burst of keystrokes. Expire even
   // without events: network filesystems and editors can miss notifications.
@@ -45,9 +46,10 @@ export function createRepoSnapshots() {
     }
   }
 
-  function load(rootDir: string, searching = false) {
+  function load(repo: string | RepoIndex, searching = false) {
     stopWatching?.()
-    const index = buildRepoIndex(rootDir)
+    const index = typeof repo === 'string' ? buildRepoIndex(repo) : repo
+    const { rootDir } = index
     if (!current || current.rootDir !== rootDir || current.fingerprint !== index.fingerprint
       || current.info.importScan.unreadable) {
       // Release the previous snapshot before building a new one. A failed scan
@@ -59,15 +61,27 @@ export function createRepoSnapshots() {
     return { snapshot: current, tree: index.tree }
   }
 
-  function search(rootDir: string) {
-    if (stopWatching && current?.rootDir === rootDir) return current
-    return load(rootDir, true).snapshot
+  function search(repo: string | RepoIndex) {
+    if (stopWatching && current?.rootDir === (typeof repo === 'string' ? repo : repo.rootDir)) return current
+    return load(repo, true).snapshot
+  }
+
+  async function prepare(rootDir: string, searching = false) {
+    if (searching && stopWatching && current?.rootDir === rootDir) return rootDir
+    const request = revision
+    const index = buildRepoIndex(rootDir)
+    if (current?.fingerprint !== index.fingerprint || current.info.importScan.unreadable) {
+      await warmRepoGrammars(index)
+    }
+    // A slower grammar load must never put an old project back into the cache.
+    return request === revision ? index : undefined
   }
 
   function clear() {
+    revision++
     stopWatching?.()
     current = undefined
   }
 
-  return { load, search, clear }
+  return { load, search, prepare, clear }
 }

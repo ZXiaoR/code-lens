@@ -51,6 +51,7 @@ export const wrongResponse: Shared.AnalyzeFileResponse = { error: 'failed' }
 // Narrowing must work for every consumer without casts or optional fallbacks.
 export function eventText(event: Shared.AnalyzeStreamEvent): string {
   switch (event.type) {
+    case 'usage': return String(event.usage.total)
     case 'init': return event.annotation.provider
     case 'queued': return String(event.position)
     case 'summarizing': return event.kind

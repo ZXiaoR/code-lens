@@ -28,18 +28,16 @@ export function RepoAtlas({ data, cacheNotice = '', error = '' }: RepoAtlasProps
     <main className="reader">
       <div className="atlas-wrap">
         <header className="atlas-head">
-          <div className="atlas-head-left">
-            <h1 className="atlas-title">{staticInfo.repoName}</h1>
-            <div className="atlas-meta">
-              {typeof staticInfo.totalCodeFiles === 'number' && (
-                <span>{staticInfo.totalCodeFiles} 个源码文件</span>
-              )}
-              {stack.map((s) => (
-                <span key={s} className="atlas-chip">
-                  {s}
-                </span>
-              ))}
-            </div>
+          <h1 className="atlas-title">{staticInfo.repoName}</h1>
+          <div className="atlas-meta">
+            {typeof staticInfo.totalCodeFiles === 'number' && (
+              <span>{staticInfo.totalCodeFiles} 个源码文件</span>
+            )}
+            {stack.map((s) => (
+              <span key={s} className="atlas-chip">
+                {s}
+              </span>
+            ))}
           </div>
         </header>
 
@@ -47,12 +45,10 @@ export function RepoAtlas({ data, cacheNotice = '', error = '' }: RepoAtlasProps
         {cacheNotice && <div className="atlas-count" role="status">{cacheNotice}</div>}
 
         {showOverviewCard && (
-          <section className="atlas-card atlas-overview">
+          <section className="atlas-overview">
             {overviewText && (
               <>
-                <div className="atlas-overview-head">
-                  <span className="atlas-overview-label">项目定位</span>
-                </div>
+                <span className="atlas-overview-label">项目定位</span>
                 <p className="atlas-tagline">{overviewText}</p>
               </>
             )}

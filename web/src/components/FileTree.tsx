@@ -6,6 +6,7 @@ import { SymbolResults, type Open } from './FactControls'
 interface FileTreeProps {
   tree: TreeNode[]
   repoHash?: string
+  repoKey?: string
   activePath: string | null
   cachedPaths: Set<string>
   analyzingPaths: Set<string>
@@ -214,6 +215,7 @@ function TreeBranch({
 export function FileTree({
   tree,
   repoHash,
+  repoKey,
   activePath,
   cachedPaths,
   analyzingPaths,
@@ -272,7 +274,7 @@ export function FileTree({
           />
         </div>}
         {repoHash && searching && <SymbolResults key={JSON.stringify([repoHash, query])}
-          hash={repoHash} query={query} hasFiles={filtered.length > 0} open={onSelectFile} />}
+          hash={repoHash} repoKey={repoKey} query={query} hasFiles={filtered.length > 0} open={onSelectFile} />}
         {query && !repoHash && !filtered.length && <p role="status">没有匹配的文件</p>}
       </div>
     </aside>

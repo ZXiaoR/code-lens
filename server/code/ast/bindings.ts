@@ -11,7 +11,7 @@ const typeOnly = new Set([
 type Definition = { kind: 'definition'; name: string; line: number }
 type Import = { kind: 'import'; spec: string; name: string; line: number; declaration: string }
 type Binding = Definition | Import | null
-type Scope = { parent?: Scope; names: Map<string, Binding>; boundary: boolean }
+type Scope = { parent?: Scope; names: Map<string, Binding>; parameters?: Map<string, number | null>; boundary: boolean }
 type Forward = { kind: 'local'; name: string }
 
 function declare<T>(names: Map<string, T | null>, name: string, value: T | null) {
@@ -28,10 +28,10 @@ function boundary(scope: Scope) {
   return scope
 }
 
-function patternNames(pattern: Node | null, visit: (name: string) => void) {
+function patternNames(pattern: Node | null, visit: (name: string, node: Node) => void) {
   if (!pattern) return
   switch (pattern.type) {
-    case 'identifier': case 'shorthand_property_identifier_pattern': visit(pattern.text); break
+    case 'identifier': case 'shorthand_property_identifier_pattern': visit(pattern.text, pattern); break
     case 'required_parameter': case 'optional_parameter': patternNames(pattern.childForFieldName('pattern'), visit); break
     case 'object_assignment_pattern': case 'assignment_pattern': patternNames(pattern.childForFieldName('left'), visit); break
     case 'pair_pattern': patternNames(pattern.childForFieldName('value'), visit); break
@@ -54,6 +54,9 @@ function moduleStatement(node: Node, scope: Scope, exports: Map<string, Binding 
   const tokens = node.children.filter(isNode).filter(c => c.type !== 'comment')
   const types = tokens[1]?.type === 'type'
   if (node.type === 'import_statement') {
+    const required = node.namedChildren.find(n => n?.type === 'import_require_clause')
+    const alias = required?.firstNamedChild
+    if (alias?.type === 'identifier') declare(scope.names, alias.text, null)
     const clause = node.namedChildren.filter(isNode).find(n => n.type === 'import_clause')
     if (!clause || !spec) return
     function bind(local: string, name: string, typeOnly = false) {
@@ -118,6 +121,11 @@ export function indexBindings(root: Node) {
     if (name && ['function_declaration', 'generator_function_declaration', 'class_declaration'].includes(type)) {
       declare(scope.names, name.text, definition(node))
     }
+    // These declarations introduce runtime names even when their contents
+    // cannot be expanded as a dependency. Interfaces and type aliases do not.
+    if (name && ['enum_declaration', 'abstract_class_declaration', 'internal_module'].includes(type)) {
+      declare(scope.names, name.text, null)
+    }
     if (type === 'variable_declarator' && name) {
       const dest = node.parent?.type === 'variable_declaration' ? boundary(scope) : scope
       const init = node.childForFieldName('value')
@@ -134,10 +142,26 @@ export function indexBindings(root: Node) {
     }
     let childScope = scope
     if (fn || ['statement_block', 'catch_clause', 'switch_body', 'for_statement', 'for_in_statement',
-      'class', 'class_declaration', 'class_static_block', 'internal_module', 'with_statement'].includes(type)) {
+      'class', 'class_declaration', 'abstract_class_declaration', 'class_static_block', 'internal_module', 'enum_body', 'with_statement'].includes(type)) {
       childScope = { parent: type === 'with_statement' ? undefined : scope, names: new Map(), boundary: fn || type === 'class_static_block' }
       const shadow = (id: string) => declare(childScope.names, id, null)
-      if (fn || type === 'catch_clause') patternNames(node.childForFieldName('parameters') || node.childForFieldName('parameter'), shadow)
+      if (type === 'enum_body') {
+        // Unqualified member references are local to initializers, including
+        // invalid forward references. Never fall through to an outer import.
+        for (const member of node.namedChildren.filter(isNode)) {
+          let key = member.type === 'enum_assignment' ? member.childForFieldName('name') : member
+          if (key?.type === 'computed_property_name') key = key.firstNamedChild
+          if (key?.type === 'property_identifier') shadow(key.text)
+          else if (key?.type === 'string') shadow(key.text.slice(1, -1))
+        }
+      }
+      if (fn || type === 'catch_clause') {
+        patternNames(node.childForFieldName('parameters') || node.childForFieldName('parameter'), (id, param) => {
+          shadow(id)
+          // A declaration is navigable even when its runtime value is unknown.
+          declare(childScope.parameters ??= new Map(), id, nodeStartLine(param))
+        })
+      }
       if (type === 'for_in_statement') {
         const kind = node.childForFieldName('kind')?.type
         patternNames(node.childForFieldName('left'), id => {
@@ -152,10 +176,11 @@ export function indexBindings(root: Node) {
       stack.push({ node: child, scope: fn && name?.id === child.id ? scope : childScope })
     }
   }
+  const globalWrites = new Set<string>()
   for (const { scope, name } of writes) {
     const owner = lookup(scope, name)
-    if (!owner) continue
-    owner.names.set(name, null)
+    if (owner) owner.names.set(name, null)
+    else globalWrites.add(name)
   }
   const exposed = new Map<string, Binding>()
   for (const [id, ref] of exports) exposed.set(id, ref?.kind === 'local' ? file.names.get(ref.name) || null : ref)
@@ -163,5 +188,17 @@ export function indexBindings(root: Node) {
     const name = id.text
     return lookup(references.get(id.id), name)?.names.get(name)
   }
-  return { exposed, bindingOf }
+  function isUnbound(id: Node) {
+    let scope = references.get(id.id)
+    const name = id.text
+    while (scope && !scope.names.has(name)) {
+      if (scope === file) return !globalWrites.has(name)
+      scope = scope.parent
+    }
+    return false
+  }
+  function parameterLine(id: Node) {
+    return lookup(references.get(id.id), id.text)?.parameters?.get(id.text)
+  }
+  return { exposed, bindingOf, isUnbound, parameterLine }
 }

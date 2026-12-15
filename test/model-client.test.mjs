@@ -35,3 +35,22 @@ test('frontend passes AbortSignal for every task kind and stops reading failed s
   assert.equal(cancelled, true)
   assert.equal(calls, 1)
 })
+
+test('a refreshed section removes the previous summary from streamed progress before synthesis', async t => {
+  const original = { startLine: 1, endLine: 2, note: 'before' }
+  const annotation = { summary: 'old', flow: 'old flow', overviewKind: 'full', complete: true, segments: [original] }
+  const change = { index: 0, segment: { ...original, note: 'after' } }
+  const events = [
+    { type: 'init', annotation, totalBatches: 1 },
+    { type: 'batch-delta', batchIndex: 1, totalBatches: 1, delta: { changes: [change], complete: false, resetOverview: true } },
+    { type: 'done', cached: false, annotation: { ...annotation, summary: 'new', segments: [change.segment] } },
+  ]
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(frame).join('')))
+  const received = []
+  await analyzeFileStream('file.ts', 'mock', true, { mode: 'section', targetStartLine: 1, onEvent: e => received.push(e.annotation) })
+  assert.deepEqual(received.map(a => a.summary), ['old', '', 'new'])
+  assert.equal(received[1].flow, '')
+  assert.equal(received[1].overviewKind, undefined)
+  assert.equal(received[1].complete, false)
+  assert.equal(received[1].segments[0].note, 'after')
+})

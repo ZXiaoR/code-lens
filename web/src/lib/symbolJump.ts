@@ -1,17 +1,14 @@
+import type { FileOutlineSymbol, SymbolLink } from '../types'
+
 interface ImportedSymbolRef {
   spec: string
   exportedName: string
 }
 
-export interface OutlineSymbol {
-  name: string
-  line: number
-  kind: 'fn' | 'class' | 'type'
-}
-
 interface FileSymbolIndex {
+  boundLinks?: Map<number, SymbolLink[]>
   localDefs: Map<string, number>
-  outline: OutlineSymbol[]
+  outline: FileOutlineSymbol[]
   importedDefs: Map<string, ImportedSymbolRef>
   goPackages: Map<string, string>
   goImportLines: Set<number>
@@ -24,7 +21,7 @@ const CONTROL_WORDS = new Set([
   'throw', 'new', 'delete', 'typeof', 'void', 'yield', 'await', 'import', 'export',
 ])
 
-const OUTLINE_PATTERNS: Array<{ re: RegExp; kind: OutlineSymbol['kind'] }> = [
+const OUTLINE_PATTERNS: Array<{ re: RegExp; kind: FileOutlineSymbol['kind']; method?: boolean }> = [
   { re: /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/, kind: 'fn' },
   { re: /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b/, kind: 'class' },
   { re: /^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)\b/, kind: 'type' },
@@ -36,16 +33,19 @@ const OUTLINE_PATTERNS: Array<{ re: RegExp; kind: OutlineSymbol['kind'] }> = [
   {
     re: /^\s*(?:(?:public|private|protected|static|override|abstract)\s+)+(?:async\s+)?(?:(?:get|set)\s+)?([A-Za-z_$][\w$]*)\s*(?:<|\()/,
     kind: 'fn',
+    method: true,
   },
   // TS/JS async or getter/setter methods inside classes/objects
   {
     re: /^\s*(?:async|get|set)\s+([A-Za-z_$][\w$]*)\s*(?:<|\()/,
     kind: 'fn',
+    method: true,
   },
   // TS/JS bare class/object methods (`  methodName(a: Foo): Bar {`)
   {
     re: /^(?:\t| {1,6})([A-Za-z_$][\w$]*)\s*(?:<[^>()]+>)?\([^=()]*\)\s*(?::\s*[^{=;]+)?\{\s*$/,
     kind: 'fn',
+    method: true,
   },
   // Go functions & receiver methods
   { re: /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*[([]/, kind: 'fn' },
@@ -60,18 +60,6 @@ const OUTLINE_PATTERNS: Array<{ re: RegExp; kind: OutlineSymbol['kind'] }> = [
   { re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:trait|type)\s+([A-Za-z_]\w*)\b/, kind: 'type' },
   // POSIX / Bash shell functions (`name() {`)
   { re: /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/, kind: 'fn' },
-]
-
-const LOCAL_DECL_PATTERNS = [
-  /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/,
-  /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b/,
-  /^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)\b/,
-  /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/,
-  /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*[([]/,
-  /^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b/,
-  /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/,
-  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|type)\s+([A-Za-z_]\w*)\b/,
-  /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/,
 ]
 
 function isLocalSpec(spec: string): boolean {
@@ -126,11 +114,13 @@ function parseRustUseTree(prefix: string, body: string, out: Map<string, Importe
 
 export function extractFileSymbols(
   content: string,
-  astOutline?: OutlineSymbol[],
+  astOutline?: FileOutlineSymbol[],
+  language?: string | null,
+  links?: SymbolLink[],
 ): FileSymbolIndex {
   const lines = content.split('\n')
   const localDefs = new Map<string, number>()
-  const outline: OutlineSymbol[] = astOutline && astOutline.length > 0 ? [...astOutline] : []
+  const outline: FileOutlineSymbol[] = astOutline && astOutline.length > 0 ? [...astOutline] : []
   const importedDefs = new Map<string, ImportedSymbolRef>()
   const goPackages = new Map<string, string>()
   const goImportLines = new Set<number>()
@@ -147,21 +137,28 @@ export function extractFileSymbols(
     // Fallback regex scan only when backend AST outline is unavailable
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
-      for (const re of LOCAL_DECL_PATTERNS) {
-        const m = line.match(re)
-        if (m && m[1] && m[1].length >= 2 && !localDefs.has(m[1])) {
-          localDefs.set(m[1], i + 1)
-          break
-        }
-      }
-      for (const { re, kind } of OUTLINE_PATTERNS) {
+      for (const { re, kind, method } of OUTLINE_PATTERNS) {
         const m = line.match(re)
         if (m && m[1] && m[1].length >= 2 && !CONTROL_WORDS.has(m[1])) {
           outline.push({ name: m[1], line: i + 1, kind })
+          if (!method && !localDefs.has(m[1])) {
+            localDefs.set(m[1], i + 1)
+          }
           break
         }
       }
     }
+  }
+
+  // An empty result also rules out name-based guesses for this source.
+  if (links) {
+    const boundLinks = new Map<number, SymbolLink[]>()
+    for (const link of links) {
+      const row = boundLinks.get(link.line)
+      if (row) row.push(link)
+      else boundLinks.set(link.line, [link])
+    }
+    return { localDefs, outline, importedDefs, goPackages, goImportLines, boundLinks, linkRegex: null, goQualRegex: null }
   }
 
   // 2. Scan multi-line ES/TS imports for local/alias modules
@@ -194,7 +191,7 @@ export function extractFileSymbols(
 
     const defaultPart = clause.replace(/\{[\s\S]*?\}/, '').replace(/,/g, '').trim()
     if (/^[A-Za-z_$][\w$]*$/.test(defaultPart) && defaultPart !== 'type') {
-      importedDefs.set(defaultPart, { spec, exportedName: defaultPart })
+      importedDefs.set(defaultPart, { spec, exportedName: 'default' })
     }
   }
 
@@ -222,41 +219,28 @@ export function extractFileSymbols(
   }
 
   // 5. Scan Go imports (`import "..."` and `import ( ... )`)
-  let inGoImportBlock = false
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim()
-    if (!inGoImportBlock) {
-      if (/^import\s*\(\s*$/.test(trimmed)) {
-        inGoImportBlock = true
+  if (language === 'go' || language === undefined) {
+    let inBlock = false
+    for (const [i, line] of lines.entries()) {
+      const trimmed = line.trim()
+      if (!inBlock && /^import\s*\(\s*(?:\/\/.*)?$/.test(trimmed)) {
+        inBlock = true
         continue
       }
-      const singleGo = trimmed.match(/^import\s+(?:([A-Za-z_]\w*)\s+)?"([^"]+)"/)
-      if (singleGo && singleGo[2].includes('/')) {
-        const spec = singleGo[2]
-        const pkgAlias = singleGo[1] || spec.split('/').pop()!.replace(/[^A-Za-z0-9_]/g, '')
-        if (pkgAlias && pkgAlias !== '_') {
-          goPackages.set(pkgAlias, spec)
-          goImportLines.add(i + 1)
-        }
-      }
-    } else {
-      if (trimmed.startsWith(')')) {
-        inGoImportBlock = false
+      if (inBlock && trimmed.startsWith(')')) {
+        inBlock = false
         continue
       }
-      const itemGo = trimmed.match(/^(?:([A-Za-z_.]\w*)\s+)?"([^"]+)"/)
-      if (itemGo && itemGo[2].includes('/')) {
-        const spec = itemGo[2]
-        const rawAlias = itemGo[1]
-        const pkgAlias =
-          rawAlias && rawAlias !== '.' && rawAlias !== '_'
-            ? rawAlias
-            : spec.split('/').pop()!.replace(/[^A-Za-z0-9_]/g, '')
-        if (pkgAlias) {
-          goPackages.set(pkgAlias, spec)
-          goImportLines.add(i + 1)
-        }
-      }
+      if (!inBlock && !/^import\s+/.test(trimmed)) continue
+      const item = inBlock ? trimmed : trimmed.slice('import'.length).trimStart()
+      const match = item.match(/^(?:([A-Za-z_]\w*|\.)\s+)?"([^"]+)"/)
+      if (!match || !match[2].includes('/')) continue
+      const [, alias, spec] = match
+      goImportLines.add(i + 1)
+      // Blank and dot imports have a path but no package qualifier.
+      if (alias === '_' || alias === '.') continue
+      const qualifier = alias || spec.split('/').pop()!.replace(/[^A-Za-z0-9_]/g, '')
+      if (qualifier) goPackages.set(qualifier, spec)
     }
   }
 
@@ -279,6 +263,30 @@ export function extractFileSymbols(
   return { localDefs, outline, importedDefs, goPackages, goImportLines, linkRegex, goQualRegex }
 }
 
+// Tree-sitter emits identifiers in source order. Tags occupy no columns,
+// and each entity emitted by the highlighter represents one source character.
+function linkBoundSymbols(html: string, links?: SymbolLink[]) {
+  if (!links?.length) return html
+  let column = 0, next = 0
+  return html.replace(/<[^>]*>|&(?:#?\w+);|[^<&]+|&/g, part => {
+    if (part.startsWith('<')) return part
+    const start = column
+    column += part.startsWith('&') ? 1 : part.length
+    let result = '', cursor = 0
+    while (next < links.length && links[next].column < column) {
+      const link = links[next++]
+      const offset = link.column - start
+      if (offset < cursor || !part.startsWith(link.name, offset)) continue
+      const attrs = 'targetLine' in link
+        ? `data-sym="${escapeAttr(link.name)}" data-target-line="${link.targetLine}" title="跳转到本文件 L${link.targetLine} 定义"`
+        : `data-sym="${escapeAttr(link.symbol)}" data-spec="${escapeAttr(link.spec)}" title="跳转到 ${escapeAttr(link.spec)} 中的 ${escapeAttr(link.symbol)}"`
+      result += part.slice(cursor, offset) + `<span class="sym-link" ${attrs}>${link.name}</span>`
+      cursor = offset + link.name.length
+    }
+    return result + part.slice(cursor)
+  })
+}
+
 /**
  * Safely wraps jumpable symbol names inside highlight.js HTML without touching
  * HTML tags, attributes, entities, comments, strings, or import-link spans.
@@ -289,15 +297,16 @@ export function linkifySymbolsInHtml(
   index: FileSymbolIndex,
 ): string {
   if (!html) return html
+  if (index.boundLinks) return linkBoundSymbols(html, index.boundLinks.get(lineNum))
 
   let processed = html
 
   // Turn Go package import strings into clickable `.import-link`
   if (index.goImportLines.has(lineNum)) {
     processed = processed.replace(
-      /<span class="hljs-string">"([^"]+)"<\/span>/g,
+      /<span class="hljs-string">&quot;([^"<>]+?)&quot;<\/span>/,
       (_m, spec: string) =>
-        `<span class="import-link" data-spec="${escapeAttr(spec)}" title="点击跳转到包 ${escapeAttr(spec)}">"${escapeAttr(spec)}"</span>`,
+        `<span class="import-link" data-spec="${spec}" title="点击跳转到包 ${spec}">&quot;${spec}&quot;</span>`,
     )
   }
 
@@ -341,7 +350,7 @@ export function linkifySymbolsInHtml(
         const sym = leadSym[1]
         const rest = chunk.slice(sym.length)
         chunk =
-          `<span class="sym-link is-ext" data-spec="${escapeAttr(goSpec)}" data-sym="${escapeAttr(sym)}" title="跳转到 ${escapeAttr(goSpec)} 中的 ${escapeAttr(sym)}">${sym}</span>` +
+          `<span class="sym-link" data-spec="${escapeAttr(goSpec)}" data-sym="${escapeAttr(sym)}" title="跳转到 ${escapeAttr(goSpec)} 中的 ${escapeAttr(sym)}">${sym}</span>` +
           rest
         pendingGoPkg = null
       } else if (chunk.trim()) {
@@ -354,7 +363,7 @@ export function linkifySymbolsInHtml(
       chunk = chunk.replace(index.goQualRegex, (_m, alias: string, sym: string) => {
         const goSpec = index.goPackages.get(alias)
         if (!goSpec) return _m
-        return `${alias}.<span class="sym-link is-ext" data-spec="${escapeAttr(goSpec)}" data-sym="${escapeAttr(sym)}" title="跳转到 ${escapeAttr(goSpec)} 中的 ${escapeAttr(sym)}">${sym}</span>`
+        return `${alias}.<span class="sym-link" data-spec="${escapeAttr(goSpec)}" data-sym="${escapeAttr(sym)}" title="跳转到 ${escapeAttr(goSpec)} 中的 ${escapeAttr(sym)}">${sym}</span>`
       })
 
       // Check if chunk ends with `pkgAlias.` (because highlight.js wrapped the symbol in the next span!)
@@ -375,7 +384,7 @@ export function linkifySymbolsInHtml(
         }
         const imp = index.importedDefs.get(name)
         if (imp) {
-          return `<span class="sym-link is-ext" data-spec="${escapeAttr(imp.spec)}" data-sym="${escapeAttr(imp.exportedName)}" title="跳转到 ${escapeAttr(imp.spec)} 中的 ${escapeAttr(imp.exportedName)}">${name}</span>`
+          return `<span class="sym-link" data-spec="${escapeAttr(imp.spec)}" data-sym="${escapeAttr(imp.exportedName)}" title="跳转到 ${escapeAttr(imp.spec)} 中的 ${escapeAttr(imp.exportedName)}">${name}</span>`
         }
         return name
       })

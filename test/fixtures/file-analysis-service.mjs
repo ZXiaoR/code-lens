@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { hashContent } from '../../server/storage/cache.ts'
+import { clearProjectCache, hashContent } from '../../server/storage/cache.ts'
 import http from 'node:http'
 import { createRequestHandler } from '../../server/http/router.ts'
 import { prepareFileAnalysis } from '../../server/analysis/file-service.ts'
@@ -12,7 +12,8 @@ fs.mkdirSync(root)
 const source = Array.from({ length: 14 }, (_, i) => `export function work${i}(x: number) {\n if (x < 0) return 0\n return x + ${i}\n}`).join('\n\n')
 fs.writeFileSync(path.join(root, 'main.ts'), source)
 const nativeFetch = globalThis.fetch, calls = []
-let failure = false
+let failure = false, revision = 0, invalid = 0
+let holdModel
 // Only the model is mocked; requests use real HTTP and isolated disk caches.
 globalThis.fetch = async (url, options) => {
   if (!String(url).endsWith('/api/chat')) return nativeFetch(url, options)
@@ -20,11 +21,14 @@ globalThis.fetch = async (url, options) => {
   const body = JSON.parse(options.body)
   const ids = body.messages[1].content.match(/仅输出区块 id 为 \[([\d, ]+)\]/)?.[1].split(',').map(Number)
   calls.push({ body, ids })
+  if (holdModel) await holdModel()
   if (failure) return new Response('model unavailable', { status: 503 })
-  const parsed = ids ? { blocks: ids.map(id => ({ id, title: `标题 ${id}`, role: `返回计算结果 ${id}`,
+  const parsed = ids ? { blocks: ids.map(id => ({ id, title: `标题 ${id}`, role: `返回计算结果 ${id} v${revision}`,
     importance: 'normal', category: 'core', why: '', keyLines: [], pitfalls: [] })) }
-    : { summary: '处理输入', flow: '输入 → 判断 → 返回' }
-  return new Response(JSON.stringify({ message: { content: JSON.stringify(parsed) },
+    : { summary: revision ? '更新概览' + revision : '处理输入', flow: '输入 → 判断 → 返回' }
+  const content = invalid > 0 ? 'broken' : JSON.stringify(parsed)
+  if (invalid > 0) invalid--
+  return new Response(JSON.stringify({ message: { content },
     prompt_eval_count: 10, eval_count: 5, done_reason: 'stop' }))
 }
 const server = http.createServer(createRequestHandler({ initialRootDir: root, defaultModel: 'test', webDistDir: root }))
@@ -48,7 +52,166 @@ const cachedPaths = (provider = 'test') => nativeFetch(base + '/api/tree?' + new
 const cacheDir = path.join(process.env.HOME, '.code-lens-cache')
 try {
   const scenario = process.argv[2]
-  if (scenario === 'validation') {
+  if (scenario === 'alias') {
+    const write = (file, text) => fs.writeFileSync(path.join(root, file), text)
+    const config = dir => write('base.json', JSON.stringify({ compilerOptions: { paths: { '@/*': [dir + '/*'] } } }))
+    for (const dir of ['lib', 'alt', 'unrelated']) fs.mkdirSync(path.join(root, dir))
+    write('unrelated/a.ts', 'export const unused = 0')
+    write('lib/common.ts', 'export function calc(x: number) { return x * 731 }')
+    write('alt/common.ts', 'export function calc(x: number) { return x * 248 }')
+    write('tsconfig.json', '{"extends":"./base"}')
+    config('lib')
+    write('main.ts', "import { calc } from '@/common'\n" + Array.from({ length: 100 }, (_, i) =>
+      `export function task${i}(x: number) { return calc(x) + ${i} }`).join('\n'))
+    const body = { path: 'main.ts', mode: 'full', batchDeltas: true }
+    const read = fs.readdirSync
+    const visits = []
+    fs.readdirSync = (dir, ...opts) => {
+      if (dir === root || dir === path.join(root, 'unrelated')) visits.push(dir)
+      return read(dir, ...opts)
+    }
+    try {
+      const result = await analyze(body)
+      assert.equal(result.result.annotation.complete, true)
+      assert.ok(result.events.filter(e => e.type === 'batch-delta').length > 2)
+      assert.match(calls[0].body.messages[1].content, /x \* 731/)
+      assert.equal((await analyze(body)).result.cached, true)
+      assert.deepEqual(visits, [])
+      config('alt')
+      assert.equal((await getFile()).cached, false)
+      holdModel = () => config('lib')
+      assert.equal((await analyze(body)).result.stale, true)
+      assert.match(calls.at(-1).body.messages[1].content, /x \* 248/)
+      holdModel = undefined
+      write('lib/common', 'new higher priority target')
+      assert.equal((await getFile()).cached, false)
+      assert.deepEqual(visits, [])
+    } finally { fs.readdirSync = read }
+  } else if (scenario === 'usage-failure') {
+    fs.writeFileSync(path.join(root, 'main.ts'), 'export function work(x: number) { return x * 2 }')
+    const usage = () => nativeFetch(base + '/api/usage').then(r => r.json())
+    const body = { path: 'main.ts', mode: 'full', force: true }
+    invalid = 2
+    const broken = await analyze(body)
+    assert.equal(broken.result.type, 'error')
+    assert.equal(broken.events.at(-2).usage.total, 30)
+    assert.equal((await usage()).totalTokens, 30)
+    assert.equal((await getFile()).cached, false)
+    invalid = 1
+    assert.equal((await analyze(body)).result.annotation.usage.total, 45)
+    assert.equal((await usage()).totalTokens, 75)
+    holdModel = () => { if (!calls.at(-1).ids) invalid = 2 }
+    const partial = await analyze(body)
+    assert.equal(partial.result.type, 'error')
+    assert.equal(partial.events.at(-2).usage.total, 45)
+    const summary = await usage()
+    assert.equal(summary.totalTokens, 120)
+    assert.equal(summary.entries[0].usage.total, 30)
+    assert.match(summary.entries[0].prompt, /根据已经完成的精读证据/)
+    holdModel = undefined
+    failure = true
+    assert.equal((await analyze(body)).result.type, 'error')
+    assert.equal((await usage()).totalTokens, 120)
+    clearProjectCache(root)
+    assert.equal((await usage()).totalTokens, 0)
+  } else if (scenario === 'utf8') {
+    const block = '测试边界汉字🌊'
+    const bytes = Buffer.from(JSON.stringify({ ...DEFAULT_PROMPTS, block }))
+    for (const char of ['测', '🌊']) {
+      for (let i = 0; i < Buffer.byteLength(char); i++) {
+        const at = bytes.indexOf(char) + i
+        await new Promise((resolve, reject) => {
+          const req = http.request(base + '/api/prompts', { method: 'PUT', headers: {
+            'Content-Type': 'application/json', 'Content-Length': bytes.length,
+          } }, res => {
+            res.resume()
+            res.on('end', () => res.statusCode === 200 ? resolve() : reject(new Error(String(res.statusCode))))
+          })
+          req.on('error', reject)
+          // Only send the suffix after the server has received the prefix.
+          server.once('request', incoming => incoming.once('data', () => req.end(bytes.subarray(at))))
+          req.write(bytes.subarray(0, at))
+        })
+        const result = await nativeFetch(base + '/api/prompts').then(r => r.json())
+        assert.equal(result.current.block, block)
+      }
+    }
+  } else if (scenario === 'stale') {
+    const write = (file, text) => fs.writeFileSync(path.join(root, file), text)
+    write('main.ts', "import { item } from './port.js'\nexport function get() { return item() }")
+    write('port.ts', "export { item } from './impl.js'")
+    const impl = n => 'export function item() { return ' + n + ' }'
+    write('impl.ts', impl(719))
+    const { repoKey, fileHash } = await getFile()
+    const body = { path: 'main.ts', mode: 'full', repoKey, fileHash, batchDeltas: true, force: true }
+    async function during(change, atSummary = false) {
+      const started = Promise.withResolvers(), resume = Promise.withResolvers()
+      holdModel = () => {
+        if (atSummary && calls.at(-1).ids) return
+        started.resolve()
+        return resume.promise
+      }
+      const pending = analyze(body)
+      await started.promise
+      try {
+        change()
+        assert.equal((await getFile()).fileHash, fileHash)
+      } finally {
+        holdModel = undefined
+        resume.resolve()
+      }
+      return pending
+    }
+    const changed = await during(() => write('impl.ts', impl(811)))
+    assert.match(calls[0].body.messages[1].content, /return 719/)
+    assert.equal(changed.result.stale, true)
+    assert.ok(!changed.events.some(e => ['batch-delta', 'batch', 'done'].includes(e.type)))
+    assert.deepEqual(await cachedPaths(), [])
+    const retargeted = await during(() => write('impl.js', impl(345)), true)
+    assert.equal(retargeted.result.stale, true)
+    assert.ok(retargeted.events.some(e => e.type === 'batch-delta'))
+    assert.ok(!retargeted.events.some(e => e.type === 'done'))
+    assert.equal((await getFile()).cached, false)
+    const prompts = await during(() => writePromptConfig({ ...DEFAULT_PROMPTS, overview: 'new overview' }))
+    assert.equal(prompts.result.stale, true)
+    assert.deepEqual(await cachedPaths(), [])
+    const unchanged = await during(() => write('impl.js', impl(345)))
+    assert.equal(unchanged.result.annotation.complete, true)
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+  } else if (scenario === 'refresh') {
+    writePromptConfig(DEFAULT_PROMPTS)
+    const body = { path: 'main.ts', mode: 'full', batchDeltas: true }
+    const first = (await analyze(body)).result.annotation
+    const section = { ...body, mode: 'section', force: true, targetStartLine: first.segments[0].startLine }
+    const before = calls.length
+    assert.equal((await analyze(section)).result.annotation.summary, first.summary)
+    assert.equal(calls.length, before + 1)
+    revision++
+    const refreshed = await analyze(section)
+    const delta = refreshed.events.find(e => e.type === 'batch-delta').delta
+    assert.equal(delta.resetOverview, true)
+    assert.equal(delta.complete, false)
+    assert.equal(refreshed.result.annotation.summary, '更新概览1')
+    assert.equal(refreshed.result.annotation.complete, true)
+    assert.deepEqual(refreshed.result.annotation.segments.slice(1), first.segments.slice(1))
+    assert.equal(calls.length, before + 3)
+    assert.match(calls.at(-1).body.messages[1].content, /返回计算结果 1 v1/)
+    assert.equal((await analyze(body)).result.cached, true)
+    revision++
+    holdModel = () => { if (!calls.at(-1).ids) failure = true }
+    assert.equal((await analyze(section)).result.type, 'error')
+    failure = false
+    holdModel = undefined
+    const partial = (await getFile()).annotation
+    assert.equal(partial.complete, false)
+    assert.equal(partial.summary, '')
+    assert.equal(partial.flow, '')
+    assert.match(partial.segments[0].note, /v2/)
+    const n = calls.length
+    assert.equal((await analyze(body)).result.annotation.summary, '更新概览2')
+    assert.equal(calls.length, n + 1)
+    assert.equal(calls.at(-1).ids, undefined)
+  } else if (scenario === 'validation') {
     fs.mkdirSync(path.join(root, 'folder'))
     fs.writeFileSync(path.join(root, 'huge.ts'), 'a'.repeat(512 * 1024 + 1))
     for (const [body, status] of [
@@ -108,6 +271,7 @@ try {
     assert.deepEqual((await getFile()).annotation, forcedFull.result.annotation)
     const usage = await nativeFetch(base + '/api/usage').then(r => r.json())
     assert.equal(usage.totalTokens, calls.length * 15, 'Cache hits and cumulative checkpoints must not double-count usage')
+    assert.match(usage.entries.at(-1).prompt, /生成快速阅读导览/)
     // Cache reuse must still invalidate changed source.
     fs.appendFileSync(path.join(root, 'main.ts'), '\nexport function added(x: number) { return x * 100 }\n')
     assert.deepEqual(await cachedPaths(), [])
@@ -157,8 +321,26 @@ try {
     assert.deepEqual(await cachedPaths(), [])
     await post('/api/switch-repo', { path: other })
     assert.deepEqual(await cachedPaths(), ['main.ts'])
+    const usage = await nativeFetch(base + '/api/usage').then(r => r.json())
+    assert.equal(usage.totalCalls, 1)
+    assert.equal(usage.totalTokens, 15)
+    assert.equal(usage.entries[0].repo, 'other')
     assert.deepEqual((await getFile()).annotation, second)
     assert.equal(calls.length, 6)
+  } else if (scenario === 'clear-failure') {
+    await analyze()
+    const log = path.join(cacheDir, '_usage.jsonl')
+    const original = fs.readFileSync(log, 'utf8')
+    const rename = fs.renameSync
+    try {
+      fs.renameSync = () => { throw new Error('replacement failed') }
+      assert.throws(() => clearProjectCache(root, () => ''), /replacement failed/)
+    } finally { fs.renameSync = rename }
+    assert.equal(fs.readFileSync(log, 'utf8'), original)
+    assert.equal(fs.readdirSync(cacheDir).some(file => file.endsWith('.tmp')), false)
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
+    assert.equal(clearProjectCache(root, () => ''), 1)
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
   } else if (scenario === 'legacy') {
     const publicResult = (await analyze()).result.annotation
     const hash = hashContent(source)
@@ -208,6 +390,9 @@ try {
     const count = calls.length
     assert.equal((await analyze(body)).result.cached, true)
     assert.equal(calls.length, count)
+    const refreshed = await analyze({ ...body, force: true })
+    assert.equal(refreshed.events.find(e => e.type === 'batch').annotation.complete, false)
+    assert.equal(refreshed.result.annotation.complete, true)
     const artifact = fs.readdirSync(cacheDir).find(name => name.startsWith('_file-'))
     fs.writeFileSync(path.join(cacheDir, artifact), JSON.stringify({
       ...JSON.parse(fs.readFileSync(path.join(cacheDir, artifact), 'utf8')), totalCount: 0, completedCount: 0,
@@ -241,6 +426,12 @@ try {
     assert.equal((await getFile()).cached, false)
     assert.equal((await analyze(body)).result.cached, false)
     assert.match(calls.filter(c => c.ids).at(-1).body.messages[1].content, /return 123/)
+    const saved = path.join(cacheDir, fs.readdirSync(cacheDir).find(name => name.startsWith('_file-')))
+    const latest = JSON.parse(fs.readFileSync(saved, 'utf8'))
+    fs.writeFileSync(saved, JSON.stringify({ ...latest, analysisVersion: 4 }))
+    assert.deepEqual(await cachedPaths(), [], 'old TypeScript dependencies may have bypassed local declarations')
+    fs.writeFileSync(saved, JSON.stringify(latest))
+    assert.deepEqual(await cachedPaths(), ['main.ts'])
     write('nested/impl.js', 'export function item() { return 345 }')
     assert.deepEqual(await cachedPaths(), [])
     assert.equal((await analyze(body)).result.cached, false)
@@ -262,6 +453,133 @@ try {
     const after = calls.length
     assert.deepEqual((await analyze({ path: 'main.ts', mode: 'full' })).result.annotation, resumed.result.annotation)
     assert.equal(calls.length, after)
+  } else if (scenario === 'progress') {
+    const file = path.join(root, 'main.ts')
+    const code = 'const OFFSET = 1\n' + Array.from({ length: 55 }, (_, i) =>
+      `export function step${i}(n: number) { return n + OFFSET + ${i} }`).join('\n')
+    fs.writeFileSync(file, code)
+    const body = { path: 'main.ts', mode: 'full', batchDeltas: true }
+    const interrupt = async at => {
+      const controller = new AbortController()
+      const job = await prepareFileAnalysis({ rootDir: root, defaultModel: 'test', body: { ...body, force: true }, signal: controller.signal })
+      const events = []
+      await assert.rejects(job.run(e => events.push(e), e => {
+        events.push(e)
+        if (e.batchIndex === (at === 'last' ? e.totalBatches : at)) controller.abort()
+      }), { name: 'AbortError' })
+      return events
+    }
+    const [init, first, second] = await interrupt(2)
+    assert.equal(init.annotation.segments.length, 56)
+    assert.equal(first.delta.changes[0].index, 1, 'skip the local declaration')
+    assert.equal(second.type, 'batch-delta')
+    assert.ok(!('annotation' in second))
+    const journal = path.join(cacheDir, fs.readdirSync(cacheDir).find(name => name.endsWith('.progress')))
+    const raw = fs.readFileSync(journal, 'utf8')
+    assert.equal(raw.trim().split('\n').length, 1)
+    assert.deepEqual(JSON.parse(raw).changes, JSON.parse(JSON.stringify(second.delta.changes)))
+    const invalid = JSON.parse(raw)
+    invalid.changes.at(-1).segment.startLine++
+    fs.writeFileSync(journal, JSON.stringify(invalid) + '\n')
+    assert.equal((await getFile()).annotation.completedCount, first.delta.completedCount, 'reject the entire mismatched batch')
+    fs.writeFileSync(journal, raw + '{"generation":')
+    const partial = (await getFile()).annotation
+    assert.equal(partial.completedCount, second.delta.completedCount)
+    assert.equal(partial.complete, false)
+    assert.deepEqual(partial.usage, second.delta.usage)
+    assert.ok(init.annotation.segments[1].pending, 'initial snapshot stays immutable')
+    for (const { index, segment } of [...first.delta.changes, ...second.delta.changes]) {
+      assert.deepEqual(partial.segments[index], JSON.parse(JSON.stringify(segment)))
+    }
+    const completedIds = new Set(calls.flatMap(call => call.ids || []))
+    const before = calls.length
+    const resumed = await analyze(body)
+    assert.equal(resumed.result.annotation.complete, true)
+    const deltas = resumed.events.filter(e => e.type === 'batch-delta')
+    assert.ok(deltas.length > 1)
+    assert.equal(deltas.at(-1).delta.complete, false, 'summary still pending')
+    assert.equal(deltas.flatMap(e => e.delta.changes).length, 55 - completedIds.size)
+    assert.ok(deltas.every(e => !e.annotation && !e.delta.dependencyFiles && !e.delta.prompt))
+    assert.ok(calls.slice(before).flatMap(call => call.ids || []).every(id => !completedIds.has(id)))
+    assert.equal(fs.existsSync(journal), false)
+    assert.deepEqual((await getFile()).annotation, resumed.result.annotation)
+    const usage = await nativeFetch(base + '/api/usage').then(r => r.json())
+    assert.equal(usage.totalTokens, calls.length * 15)
+    assert.match(usage.entries[0].prompt, /根据已经完成的精读证据/)
+    const [, replacement] = await interrupt(1)
+    fs.writeFileSync(journal, raw)
+    assert.equal((await getFile()).annotation.completedCount, replacement.delta.completedCount, 'ignore other generations')
+    const cleared = await nativeFetch(base + '/api/cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rootDir: root }) })
+    assert.deepEqual(await cleared.json(), { removed: 1 })
+    assert.equal(fs.existsSync(journal), false)
+
+    await interrupt('last')
+    const pendingOverview = (await getFile()).annotation
+    assert.equal(pendingOverview.completedCount, 55)
+    assert.equal(pendingOverview.complete, false)
+    const beforeOverview = calls.length
+    const finished = await analyze(body)
+    assert.equal(finished.result.annotation.complete, true)
+    assert.ok(calls.length > beforeOverview)
+    assert.ok(calls.slice(beforeOverview).every(call => !call.ids), 'resume only the overview')
+    assert.equal(fs.existsSync(journal), false)
+  } else if (scenario === 'identity') {
+    const twin = path.join(process.env.HOME, 'second', path.basename(root))
+    fs.mkdirSync(twin, { recursive: true })
+    const replace = (dir, value) => fs.writeFileSync(path.join(dir, 'main.ts'), `export function scale() { return ${value} }`)
+    replace(root, 41)
+    replace(twin, 41)
+    const post = (route, body) => nativeFetch(base + '/api/' + route, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    const version = ({ repoKey, fileHash }) => ({ path: 'main.ts', repoKey, fileHash })
+    const first = version(await getFile())
+    assert.match(first.repoKey, /^[0-9a-f]{64}$/)
+    assert.equal(first.fileHash, hashContent(fs.readFileSync(path.join(root, 'main.ts'), 'utf8')))
+    const started = Promise.withResolvers(), resume = Promise.withResolvers()
+    holdModel = () => { started.resolve(); return resume.promise }
+    const active = analyze({ ...first, mode: 'full', batchDeltas: true })
+    await started.promise
+    const switched = await post('switch-repo', { path: twin }).then(r => r.json())
+    const second = version(await getFile())
+    assert.equal(switched.repoKey, second.repoKey)
+    assert.notEqual(first.repoKey, second.repoKey)
+    assert.equal(first.fileHash, second.fileHash)
+    holdModel = undefined
+    resume.resolve()
+    assert.equal((await active).result.annotation.complete, true)
+    assert.deepEqual(await cachedPaths(), [])
+    const log = () => fs.readFileSync(path.join(cacheDir, '_usage.jsonl'), 'utf8')
+    assert.ok(log().trim().split('\n').every(line => JSON.parse(line).repoKey === first.repoKey))
+
+    async function conflict(identity, message) {
+      const before = calls.length, previousLog = log()
+      for (const mode of ['overview', 'section', 'full']) {
+        const stream = await analyze({ ...identity, mode, targetStartLine: 1, force: mode !== 'full' })
+        assert.equal(stream.status, 409)
+        assert.match(stream.result.error, message)
+        assert.deepEqual(stream.events, [])
+      }
+      const ask = await post('ask', { ...identity, question: 'explain', startLine: 1, endLine: 1 })
+      assert.equal(ask.status, 409)
+      assert.match((await ask.json()).error, message)
+      assert.equal(calls.length, before)
+      assert.equal(log(), previousLog)
+    }
+    await conflict(first, /项目已切换/)
+    await conflict({ ...second, fileHash: undefined }, /版本信息不完整/)
+    await conflict({ ...second, repoKey: undefined }, /版本信息不完整/)
+    replace(twin, 52)
+    await conflict(first, /项目已切换/)
+    await conflict(second, /文件内容已变化/)
+    const latest = version(await getFile())
+    assert.equal(latest.repoKey, second.repoKey)
+    assert.notEqual(latest.fileHash, second.fileHash)
+    assert.equal((await analyze({ ...latest, mode: 'full' })).result.annotation.complete, true)
+    assert.match(calls.filter(call => call.ids).at(-1).body.messages[1].content, /return 52/)
+    await conflict(second, /文件内容已变化/)
+    await post('switch-repo', { path: root })
+    assert.equal((await analyze({ ...first, mode: 'full' })).result.cached, true)
   } else if (scenario === 'snapshot') {
     const other = path.join(process.env.HOME, 'other')
     fs.mkdirSync(other)

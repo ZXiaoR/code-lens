@@ -16,6 +16,7 @@ interface HeaderProps {
 }
 export function ReaderHeader({ file, reading, actions, tools }: HeaderProps) {
   const { ann, hasGuide, completedCount, totalCount, isFullComplete } = reading
+  const needsSummary = totalCount > 0 && completedCount === totalCount && !isFullComplete
   const { canGoBack, onGoBack, statusKind, statusText, isBusy, canCancel, onCancel, ollamaReady, recommendedModel, onRunGuide, onRunFull } = actions
   const { isMarkdown, mdMode, setMdMode, searchOpen, setSearchOpen, setSearchFocusSeq, canFoldAny, isAllFolded, toggleFoldAll, hasNotes, showNotes, setShowNotes } = tools
   const modelDisabledHint = `请先准备本地模型 (ollama pull ${recommendedModel})`
@@ -137,7 +138,7 @@ export function ReaderHeader({ file, reading, actions, tools }: HeaderProps) {
                     title={
                       !ollamaReady
                         ? modelDisabledHint
-                        : completedCount > 0
+                        : needsSummary ? '已完成所有段落，仅汇总全文概览' : completedCount > 0
                           ? `从断点继续精读剩余 ${Math.max(0, totalCount - completedCount)} 段`
                           : `逐段精读全部 ${totalCount} 段（支持随时暂停）`
                     }
@@ -147,7 +148,7 @@ export function ReaderHeader({ file, reading, actions, tools }: HeaderProps) {
                       <path d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4L8 1.8Z" fill="currentColor" />
                     </svg>
                     <span>
-                      {completedCount > 0
+                      {needsSummary ? '汇总全文概览' : completedCount > 0
                         ? `继续精读 (${completedCount}/${totalCount})`
                         : `全文精读 · ${totalCount} 段`}
                     </span>

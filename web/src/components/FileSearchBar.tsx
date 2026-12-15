@@ -1,7 +1,7 @@
 import type { KeyboardEvent } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { LineMatchRange } from '../lib/highlight'
-import type { OutlineSymbol } from '../lib/symbolJump'
+import type { FileOutlineSymbol } from '../types'
 
 export interface SearchMatchState {
   activeLine: number | null
@@ -33,7 +33,7 @@ interface FileSearchBarProps {
   filePath: string
   offsetForNotes: boolean
   lines: string[]
-  symbols: OutlineSymbol[]
+  symbols: FileOutlineSymbol[]
   onActiveMatchChange: (info: SearchMatchState) => void
   onJumpToLine: (lineNum: number, smooth?: boolean) => void
   onClose: () => void
@@ -172,7 +172,7 @@ export function FileSearchBar({
     onJumpToLine(occurrences[nextIdx].line, false)
   }
 
-  const pickSymbol = (sym: OutlineSymbol) => {
+  const pickSymbol = (sym: FileOutlineSymbol) => {
     onJumpToLine(sym.line, true)
     setSymbolMenuOpen(false)
     if (isAtSymbolMode) {

@@ -15,8 +15,9 @@ function Pager({ page, total, limit, set }: { page: number; total: number; limit
 
 const symbols = { fn: '函数 / 方法', class: '类 / 结构', type: '类型' }
 
-export function SymbolResults({ hash, query, hasFiles, open }: {
+export function SymbolResults({ hash, repoKey, query, hasFiles, open }: {
   hash: string
+  repoKey?: string
   query: string
   hasFiles: boolean
   open: Open
@@ -28,12 +29,12 @@ export function SymbolResults({ hash, query, hasFiles, open }: {
   useEffect(() => {
     const ac = new AbortController()
     const timer = window.setTimeout(() => {
-      fetchFacts(hash, query, page, ac.signal).then(data => {
+      fetchFacts(hash, query, page, ac.signal, repoKey).then(data => {
         if (!ac.signal.aborted) setData(data)
       }).catch(e => { if (!ac.signal.aborted) setError(String(e.message)) })
     }, 280)
     return () => { window.clearTimeout(timer); ac.abort() }
-  }, [hash, query, page, retry])
+  }, [hash, repoKey, query, page, retry])
 
   function changePage(n: number) {
     setPage(n)
@@ -55,7 +56,7 @@ export function SymbolResults({ hash, query, hasFiles, open }: {
               <small>{item.file}:{item.line}</small>
             </button>)}
         </div>
-        <div className="facts-line facts-foot">
+        <div className="facts-foot">
           <span aria-live="polite">第 {page * data.limit + 1}–{Math.min(data.total, (page + 1) * data.limit)} 条，共 {data.total} 条</span>
           <Pager page={page} total={data.total} limit={data.limit} set={changePage} />
         </div>

@@ -4,8 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { chunkSourceIntoBlocks } from '../server/code/chunker.ts'
-import { ANALYSIS_PROFILE, ContextBudgetError, buildSourceContext, estimateTokens,
+import { ANALYSIS_PROFILE, buildSourceContext,
   packEvidence, planAnalysisBatches, prepareAnalysisContext } from '../server/analysis/context.ts'
+import { ContextBudgetError, estimateTokens } from '../server/llm/budget.ts'
 import { requestOllamaJson } from '../server/llm/ollama-json.ts'
 import { validBlocks } from '../server/analysis/schema.ts'
 
@@ -185,6 +186,30 @@ test('model cannot attach dependency-file lines or duplicate IDs to target block
   assert.equal(validBlocks({ blocks: [item, item] }, batch), false)
 })
 
+test('local value declarations hide an imported value while type-only names leave it intact', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-shadow-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(root, 'values.ts'), 'export const flags = { Ready: 73561 }')
+  for (const name of ['Phase', 'ResultCode']) {
+    async function inspect(declaration) {
+      const src = `import { flags as ${name} } from './values'
+export function select() {
+  ${declaration}
+  return ${name}.Ready
+}`
+      const bundle = await prepare(src, 'select.ts', root)
+      return buildSourceContext(bundle, [bundle.blocks.at(-1)], '精读').userContent
+    }
+    for (const local of [`enum ${name} { Ready }`, `const enum ${name} { Ready }`,
+      `abstract class ${name} { static Ready = 1 }`]) {
+      assert.doesNotMatch(await inspect(local), /73561|已解析绑定/)
+    }
+    for (const local of ['', `type ${name} = string`, `{ enum ${name} { Ready } }`]) {
+      assert.match(await inspect(local), /73561/)
+    }
+  }
+})
+
 test('only explicit runtime exports reach the model, including renamed, forwarded and default values', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-export-'))
   try {
@@ -248,4 +273,95 @@ test('configured aliases require path evidence and file dependencies cannot cros
     fs.symlinkSync(home, path.join(root, 'link'), 'junction')
     assert.doesNotMatch(await inspect('./link/source/src/values'), /666/)
   } finally { fs.rmSync(home, { recursive: true, force: true }) }
+})
+
+test('enum members hide outer imports only inside initializers', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-enum-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const name of ['Priority', 'Mode']) {
+    fs.writeFileSync(path.join(root, 'params.ts'), 'export const ' + name + ' = 97413')
+    async function inspect(member, tail = '') {
+      const src = `import { ${name} } from './params'
+enum Kind { ${member}, Next = ${name} + 1 }
+${tail}`
+      const bundle = await prepare(src, 'sample.ts', root)
+      return buildSourceContext(bundle, bundle.blocks, '精读').userContent
+    }
+    for (const member of [name, name + ' = 1', '"' + name + '" = 1', '["' + name + '"] = 1']) {
+      assert.doesNotMatch(await inspect(member), /97413|已解析绑定/)
+    }
+    assert.match(await inspect('First = 1'), /97413/)
+    assert.match(await inspect(name, 'export const outer = ' + name), /97413/)
+  }
+})
+
+test('navigation and analysis agree on extension priority, alias configuration and forwarded targets', async t => {
+  const { resolveImportTarget, resolveSymbolTarget } = await import('../server/code/tree.ts')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-nav-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  function write(file, content) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
+    fs.writeFileSync(path.join(root, file), content)
+  }
+  const entry = 'main.ts'
+  async function check(spec, target, symbolTarget = target) {
+    const src = `import { convert } from '${spec}'
+export function call() { return convert() }`
+    write(entry, src)
+    const bundle = await prepare(src, entry, root)
+    const info = buildSourceContext(bundle, bundle.blocks, '精读').userContent
+    assert.equal(resolveImportTarget(root, entry, spec), target)
+    assert.equal(resolveSymbolTarget(root, entry, spec, 'convert')?.path ?? null, symbolTarget)
+    if (target) assert.ok(info.includes('return "' + symbolTarget + '"'), info)
+    else assert.doesNotMatch(info, /已解析绑定/)
+  }
+  for (const file of ['unit.js', 'unit.ts', 'phase.cts', 'src/item.ts', 'alt/item.ts', 'actual/item.ts']) {
+    write(file, `export function convert() { return "${file}" }`)
+  }
+  await check('./unit.js', 'unit.js')
+  fs.unlinkSync(path.join(root, 'unit.js'))
+  await check('./unit.js', 'unit.ts')
+  await check('./phase.cjs', 'phase.cts')
+  await check('@/item', null)
+  write('tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@/*': ['./alt/*'], '~/*': ['./actual/*'] } } }))
+  await check('@/item', 'alt/item.ts')
+  await check('~/item', 'actual/item.ts')
+  write('port.ts', "export { convert } from '~/item'")
+  await check('./port.js', 'port.ts', 'actual/item.ts')
+  write('port.ts', "import { convert as original } from '@/item'\nexport { original as convert }")
+  await check('./port.js', 'port.ts', 'alt/item.ts')
+  write('port.ts', "export { convert as default } from '@/item'")
+  const { extractFileSymbols } = await import('../web/src/lib/symbolJump.ts')
+  const { spec, exportedName } = extractFileSymbols("import transform from './port'").importedDefs.get('transform')
+  write('alt/item.ts', 'class View {\n  convert() { return 1 }\n}\nexport function convert() { return 2 }')
+  assert.deepEqual(resolveSymbolTarget(root, entry, spec, exportedName), { path: 'alt/item.ts', symbol: 'convert', line: 4 })
+})
+
+test('single-file aliases follow project references and the repository visibility rules', async t => {
+  const { javascriptPaths, javascriptResolver } = await import('../server/code/references/javascript.ts')
+  const { buildRepoIndex } = await import('../server/code/repo-index.ts')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-alias-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  function write(file, text) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
+    fs.writeFileSync(path.join(root, file), text)
+  }
+  write('tsconfig.json', '{"files":[],"references":[{"path":"./config.json"}]}')
+  write('config.json', '{"extends":"./base","include":["src/**/*.ts"]}')
+  write('base.json', '{"compilerOptions":{"paths":{"@/*":["./*"]}}}')
+  write('src/main.ts', '')
+  write('go.mod', 'module test')
+  write('tsconfig.build.json', '{"compilerOptions":{"outDir":"out"}}')
+  const visible = ['lib', 'tests', 'fixtures']
+  const hidden = ['build', 'node_modules', '.hidden', 'vendor', 'out']
+  for (const dir of [...visible, ...hidden]) write(dir + '/part.ts', 'export const part = 1')
+  fs.symlinkSync(path.join(root, 'lib'), path.join(root, 'link'), 'junction')
+  const indexed = javascriptResolver(buildRepoIndex(root))
+  const direct = javascriptPaths(root)
+  for (const dir of [...visible, ...hidden, 'link', 'missing']) {
+    const spec = '@/' + dir + '/part'
+    const expected = visible.includes(dir) ? dir + '/part.ts' : null
+    assert.equal(direct('src/main.ts', spec), expected, spec)
+    assert.equal(indexed('src/main.ts', { spec, kind: 'import', line: 1 })?.path ?? null, expected, spec)
+  }
 })

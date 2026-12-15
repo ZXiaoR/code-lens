@@ -87,8 +87,7 @@ export function highlightCodeLine(raw: string, language: string | null): string 
   const trimmed = raw.trim()
   if (
     trimmed.startsWith('/*') ||
-    trimmed.startsWith('*') ||
-    trimmed.startsWith('*/')
+    trimmed.startsWith('*')
   ) {
     return `<span class="hljs-comment">${escapeHtml(raw)}</span>`
   }
@@ -104,11 +103,13 @@ export function highlightCodeLine(raw: string, language: string | null): string 
     html = escapeHtml(raw)
   }
 
-  if (/\b(import|export|require|from)\b/.test(raw)) {
+  if (language === 'javascript' || language === 'typescript') {
+    // highlight.js encodes both kinds of quotes. Keep the encoded path in
+    // both text and data-spec so the browser decodes it exactly once.
     html = html.replace(
-      /<span class="hljs-string">(['"`])((?:\.\.?\/|@\/|~\/)[^'"`]+)\1<\/span>/g,
-      (_m, quote: string, spec: string) =>
-        `<span class="import-link" data-spec="${spec}" title="点击跳转到 ${spec}">${quote}${spec}${quote}</span>`,
+      /(<span class="hljs-(?:keyword|built_in)">(?:from|import|require)<\/span>\s*\(?\s*)<span class="hljs-string">(&#x27;|&quot;|`)((?:\.\.?\/|@\/|~\/)[^<>"`]+?)\2<\/span>/g,
+      (_m, prefix: string, quote: string, spec: string) =>
+        `${prefix}<span class="import-link" data-spec="${spec}" title="点击跳转到 ${spec}">${quote}${spec}${quote}</span>`,
     )
   }
 

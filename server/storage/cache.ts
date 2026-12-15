@@ -1,11 +1,12 @@
-import type { FileAnnotation, UsageEntry, UsageResponse } from '../../shared/api.js'
+import type { BatchDelta, FileAnnotation, UsageEntry, UsageResponse } from '../../shared/api.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import { StringDecoder } from 'node:string_decoder'
 
-const CACHE_DIR = path.join(os.homedir(), '.code-lens-cache')
+export const CACHE_DIR = path.join(os.homedir(), '.code-lens-cache')
 const INDEX_PATH = path.join(CACHE_DIR, '_index.json')
 const USAGE_LOG_PATH = path.join(CACHE_DIR, '_usage.jsonl')
 const REPOS_PATH = path.join(CACHE_DIR, '_repos.json')
@@ -18,6 +19,10 @@ export function hashContent(content: string) {
   return digest(content).slice(0, 16)
 }
 
+export function repositoryKey(rootDir: string) {
+  return digest(rootDir)
+}
+
 export interface FileCacheKey {
   rootDir: string
   relPath: string
@@ -27,7 +32,7 @@ export interface FileCacheKey {
 
 function cachePath({ rootDir, relPath, fileHash, variant }: FileCacheKey) {
   const id = digest(JSON.stringify([relPath, fileHash, variant]))
-  return path.join(CACHE_DIR, `_file-${digest(rootDir)}-${id}.json`)
+  return path.join(CACHE_DIR, `_file-${repositoryKey(rootDir)}-${id}.json`)
 }
 
 // Older names were shared by every path with the same content. Only use them
@@ -75,21 +80,71 @@ export interface FileCheckpoint extends FileAnnotation {
   prompt: string
 }
 
+export interface CheckpointDelta extends BatchDelta {
+  analyzedAt: string
+}
+
+// Only a complete line acknowledges a batch. A torn final append leaves the
+// previous batches usable. A replacement snapshot always has a new generation.
+function replayProgress(file: string, generation: string, base: FileCheckpoint) {
+  if (!fs.existsSync(file)) return
+  const lines = fs.readFileSync(file, 'utf8').split('\n')
+  lines.pop()
+  for (const line of lines) {
+    let row
+    try { row = JSON.parse(line) } catch { break }
+    if (row?.generation !== generation) continue
+    const { changes, completedCount, usage, elapsedMs, analyzedAt } = row
+    if (row.complete !== false || !Array.isArray(changes) || !changes.length ||
+      completedCount !== base.completedCount + changes.length || completedCount > base.totalCount ||
+      !Number.isFinite(elapsedMs) || typeof analyzedAt !== 'string' ||
+      ![usage?.input, usage?.output, usage?.cachedInput, usage?.total].every(Number.isFinite) ||
+      usage.total !== usage.input + usage.output || typeof usage.estimated !== 'boolean') break
+    const seen = new Set<number>()
+    const valid = changes.every(change => {
+      const index = change?.index
+      const segment = change?.segment
+      if (!Number.isInteger(index) || seen.has(index)) return false
+      seen.add(index)
+      const prev = base.segments[index]
+      return prev?.pending && segment && !segment.pending && segment.startLine === prev.startLine &&
+        segment.endLine === prev.endLine && typeof segment.title === 'string' && typeof segment.note === 'string' &&
+        Array.isArray(segment.keyLines) && segment.keyLines.every(k => k && typeof k.note === 'string' &&
+          Number.isInteger(k.startLine) && Number.isInteger(k.endLine) && k.startLine >= segment.startLine &&
+          k.endLine <= segment.endLine && k.startLine <= k.endLine) &&
+        Array.isArray(segment.pitfalls) && segment.pitfalls.every(p => typeof p === 'string')
+    })
+    if (!valid) break
+    for (const { index, segment } of changes) base.segments[index] = segment
+    Object.assign(base, { usage, elapsedMs, analyzedAt, completedCount, complete: false })
+  }
+}
+
 export function readCache(key: FileCacheKey): FileCheckpoint | null {
   const files = [cachePath(key), ...legacyNames(key.fileHash, key.variant).map(name => path.join(CACHE_DIR, name))]
   for (const file of files) {
     try {
       if (!fs.existsSync(file)) continue
       const data = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (data?.sourceRoot === key.rootDir && data.sourcePath === key.relPath) return data
+      if (data?.sourceRoot !== key.rootDir || data.sourcePath !== key.relPath) continue
+      const { generation, ...checkpoint } = data
+      if (typeof generation === 'string' && file === files[0]) replayProgress(file + '.progress', generation, checkpoint)
+      return checkpoint
     } catch { /* Unreadable checkpoints are cache misses. */ }
   }
   return null
 }
 
-export function writeCache(key: FileCacheKey, data: FileCheckpoint) {
-  writeJson(cachePath(key), { ...data, sourceRoot: key.rootDir, sourcePath: key.relPath })
+export function writeCache(key: FileCacheKey, data: FileCheckpoint, moreBatches = false) {
+  const file = cachePath(key)
+  const progress = file + '.progress'
+  const generation = moreBatches ? crypto.randomUUID() : undefined
+  writeJson(file, { ...data, sourceRoot: key.rootDir, sourcePath: key.relPath, generation })
+  if (fs.existsSync(progress)) fs.unlinkSync(progress)
   recordCachedPath(key)
+  if (generation) return (delta: CheckpointDelta) => {
+    fs.appendFileSync(progress, JSON.stringify({ generation, ...delta }) + '\n', 'utf8')
+  }
 }
 
 export function recordCachedPath({ rootDir, relPath, variant, fileHash }: FileCacheKey) {
@@ -115,10 +170,71 @@ export function indexedPaths(rootDir: string, variant: string) {
   return paths
 }
 
+function* usageLogLines() {
+  const input = fs.openSync(USAGE_LOG_PATH, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    const decoder = new StringDecoder('utf8')
+    let rest = ''
+    for (;;) {
+      const count = fs.readSync(input, buffer)
+      if (!count) break
+      const lines = (rest + decoder.write(buffer.subarray(0, count))).split('\n')
+      rest = lines.pop()!
+      for (const line of lines) yield line + '\n'
+    }
+    rest += decoder.end()
+    if (rest) yield rest
+  } finally { fs.closeSync(input) }
+}
+
+// Remove entire project records, including entries outside the UI's 200-row window.
+// Do not yield between reading and replacing the log: the server appends to it
+// synchronously, including when a task for a different project finishes.
+function clearProjectUsage(rootDir: string) {
+  const before = fs.lstatSync(USAGE_LOG_PATH, { throwIfNoEntry: false, bigint: true })
+  if (!before) return
+  if (!before.isFile()) throw new Error('用量日志路径异常，未清理')
+  const key = repositoryKey(rootDir)
+  const repo = path.basename(rootDir)
+  const temp = USAGE_LOG_PATH + '.' + crypto.randomUUID() + '.tmp'
+  const output = fs.openSync(temp, 'wx', 0o600)
+  let changed = false
+  try {
+    try {
+      let chunk = ''
+      for (const line of usageLogLines()) {
+        let entry
+        try { entry = JSON.parse(line) } catch { /* Preserve unrecognized lines. */ }
+        const matches = entry?.repoKey != null ? entry.repoKey === key : entry?.repo === repo
+        if (matches) {
+          changed = true
+          continue
+        }
+        chunk += line
+        if (chunk.length >= 65536) {
+          fs.writeFileSync(output, chunk)
+          chunk = ''
+        }
+      }
+      if (chunk) fs.writeFileSync(output, chunk)
+    } finally { fs.closeSync(output) }
+    if (!changed) return
+    const after = fs.lstatSync(USAGE_LOG_PATH, { bigint: true })
+    if (before.ino !== after.ino || before.ctimeNs !== after.ctimeNs || before.size !== after.size) {
+      throw new Error('用量日志已变化，请重新清理')
+    }
+    fs.renameSync(temp, USAGE_LOG_PATH)
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp)
+  }
+}
+
 /** Remove only results attributable to this repository, across providers and prompt versions. */
 export function clearProjectCache(rootDir: string, getRepoHash: () => string): number {
   if (!fs.existsSync(CACHE_DIR)) return 0
   if (!fs.lstatSync(CACHE_DIR).isDirectory()) throw new Error('缓存目录异常，未清理')
+  clearProjectUsage(rootDir)
   const index = readIndex()
   const keys: string[] = []
   const indexed = new Set<string>()
@@ -146,12 +262,12 @@ export function clearProjectCache(rootDir: string, getRepoHash: () => string): n
 
   let removed = 0
   let repoHash: string | undefined
-  const filePrefix = `_file-${digest(rootDir)}-`
+  const filePrefix = `_file-${repositoryKey(rootDir)}-`
   for (const entry of fs.readdirSync(CACHE_DIR, { withFileTypes: true })) {
     if (!entry.isFile()) continue
-    if (entry.name.startsWith(filePrefix) && /^[a-f0-9]{64}\.json$/.test(entry.name.slice(filePrefix.length))) {
+    if (entry.name.startsWith(filePrefix) && /^[a-f0-9]{64}\.json(?:\.progress)?$/.test(entry.name.slice(filePrefix.length))) {
       fs.unlinkSync(path.join(CACHE_DIR, entry.name))
-      removed++
+      if (entry.name.endsWith('.json')) removed++
       continue
     }
     if (!/^(?:_(?:module|reading)-[a-f0-9]{64}|(?:_atlas-[a-f0-9]{14}|[a-f0-9]{16})-.+)\.json$/.test(entry.name)) continue
@@ -180,12 +296,14 @@ export function clearProjectCache(rootDir: string, getRepoHash: () => string): n
   return removed
 }
 
-export function appendUsageLog(entry) {
+export function appendUsageLog({ rootDir, ...entry }: UsageEntry & { rootDir: string }) {
   fs.mkdirSync(CACHE_DIR, { recursive: true })
-  fs.appendFileSync(USAGE_LOG_PATH, `${JSON.stringify(entry)}\n`, 'utf-8')
+  fs.appendFileSync(USAGE_LOG_PATH, JSON.stringify({ ...entry, repoKey: repositoryKey(rootDir) }) + '\n', 'utf-8')
 }
 
-export async function readUsageSummary({ limit = 200, now = new Date() } = {}): Promise<UsageResponse> {
+export async function readUsageSummary({ limit = 200, now = new Date(), rootDir }: {
+  limit?: number; now?: Date; rootDir?: string
+} = {}): Promise<UsageResponse> {
   const summary = { totalTokens: 0, todayTokens: 0, totalCalls: 0, byProvider: Object.create(null), entries: [] as UsageEntry[] }
   const today = new Date(now)
   today.setHours(0, 0, 0, 0)
@@ -221,7 +339,7 @@ export async function readUsageSummary({ limit = 200, now = new Date() } = {}): 
     input.destroy()
   }
   summary.entries.reverse()
-  return summary
+  return rootDir ? { ...summary, currentRepo: { rootDir, key: repositoryKey(rootDir) } } : summary
 }
 
 export function readRecentRepos() {

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMarkdownPath, renderMarkdownHtml } from '../lib/markdown'
 import { EMPTY_SEARCH_MATCHES, FileSearchBar, type SearchMatchState } from './FileSearchBar'
 import { MarginaliaCard, type HoveredKeyLine } from './MarginaliaCard'
-import type { CodeReaderProps } from './reader/types'
+import type { CodeReaderProps, HighlightRange } from './reader/types'
 import { useReaderSource } from './reader/useReaderSource'
 import { useReaderFolding } from './reader/useReaderFolding'
 import { useReaderSegments } from './reader/useReaderSegments'
@@ -16,6 +16,7 @@ import { ReaderCodeRows } from './reader/ReaderCodeRows'
 import { getReadingProgress } from './reader/readingState'
 
 export function CodeReader({
+  questionReset,
   file,
   provider,
   ollamaReady,
@@ -41,13 +42,13 @@ export function CodeReader({
   const handledJumpSeq = useRef<number | null>(null)
   const [showNotes, setShowNotes] = useState(true)
   const { noteWidth, isDragging, startResize } = useReaderResize()
-  const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null)
+  const [highlightRange, setHighlightRange] = useState<HighlightRange | null>(null)
   const [hoveredCardKey, setHoveredCardKey] = useState<string | null>(null)
   const [codeHoveredSegKey, setCodeHoveredSegKey] = useState<string | null>(null)
   const [selectedSegKey, setSelectedSegKey] = useState<string | null>(null)
   const [hoveredKeyLine, setHoveredKeyLine] = useState<HoveredKeyLine | null>(null)
 
-  const { openAskKey, setOpenAskKey, askInput, setAskInput, askingKey, qaBySeg, cancelAsk, handleSubmitAsk } = useReaderQuestions(file, provider, onAddTokens)
+  const { openAskKey, setOpenAskKey, askInput, setAskInput, askingKey, qaBySeg, cancelAsk, handleSubmitAsk } = useReaderQuestions(file, provider, onAddTokens, questionReset)
   const [mdMode, setMdMode] = useState<'preview' | 'source'>('preview')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchFocusSeq, setSearchFocusSeq] = useState(0)
@@ -118,7 +119,7 @@ export function CodeReader({
         onClickSymbol(explicitSpec, sym)
         return
       }
-      const localLine = symbolIndex.localDefs.get(sym)
+      const localLine = Number(symEl.dataset.targetLine) || symbolIndex.localDefs.get(sym)
       if (localLine) {
         e.stopPropagation()
         scrollToLine(localLine)
@@ -280,7 +281,7 @@ export function CodeReader({
     }
   }, [file?.path, jumpTarget, symbolIndex, scrollToLine, lines.length, visibleCards])
 
-  const handleClickKeyLine = (start: number, end: number) => {
+  const handleClickKeyLine = useCallback((start: number, end: number) => {
     unfoldRange(start, end)
     const togglingOff =
       highlightRange !== null && highlightRange.start === start && highlightRange.end === end
@@ -294,7 +295,18 @@ export function CodeReader({
         if (pane && pane.scrollLeft !== savedLeft) pane.scrollLeft = savedLeft
       })
     }
-  }
+  }, [highlightRange, unfoldRange])
+
+  const jumpToStart = useCallback((key: string, line: number) => {
+    setSelectedSegKey(key)
+    scrollToLine(line)
+  }, [scrollToLine])
+
+  const openAsk = useCallback((key: string) => {
+    setSelectedSegKey(key)
+    setOpenAskKey(key)
+    setAskInput('')
+  }, [setOpenAskKey, setAskInput])
 
   const hasNotes = Boolean(baseSegments?.length)
 
@@ -375,7 +387,7 @@ export function CodeReader({
   return (
     <main className={`reader is-file-view ${isDragging ? 'resizing' : ''}`}>
       <div
-        className="file-card is-split-card"
+        className="file-card"
         style={{ '--note-width': `${noteWidth}px` } as CSSProperties}
       >
         <div className="file-top-fixed">
@@ -402,7 +414,7 @@ export function CodeReader({
         {preview ? (
           <article
             ref={mdRef}
-            className="md-body is-scrollable-md"
+            className="md-body"
             onClick={handleMarkdownClick}
             dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
           />
@@ -464,10 +476,6 @@ export function CodeReader({
                   onScroll={scheduleMeasureConnector}
                 >
                   {visibleCards.map((item) => {
-                    const jumpToStart = () => {
-                      setSelectedSegKey(item.segKey)
-                      scrollToLine(item.seg.startLine)
-                    }
                     const isLinked =
                       hoveredCardKey === item.segKey ||
                       codeHoveredSegKey === item.segKey ||
@@ -476,10 +484,7 @@ export function CodeReader({
                       <MarginaliaCard
                         key={item.segKey}
                         seg={item.seg}
-                        onAnalyzeSection={(force) => {
-                          jumpToStart()
-                          onAnalyzeSection(item.seg.startLine, force)
-                        }}
+                        onAnalyzeSection={onAnalyzeSection}
                         canAnalyzeSection={canAnalyzeSection}
                         isAnalyzing={analyzingStartLine === item.seg.startLine}
                         segKey={item.segKey}
@@ -488,24 +493,19 @@ export function CodeReader({
                         isLinkedActive={isLinked}
                         highlightRange={highlightRange}
                         hoveredKeyLine={hoveredKeyLine}
-                        qaItems={qaBySeg[item.segKey] || []}
-                        isAskOpen={openAskKey === item.segKey}
+                        qaItems={qaBySeg[item.segKey]}
                         isAsking={askingKey === item.segKey}
-                        askInput={askInput}
+                        askInput={openAskKey === item.segKey ? askInput : ''}
                         registerCardEl={registerCardEl}
                         registerBadgeEl={registerBadgeEl}
                         onHoverCard={setHoveredCardKey}
                         onHoverKeyLine={setHoveredKeyLine}
                         onJumpToStart={jumpToStart}
                         onClickKeyLine={handleClickKeyLine}
-                        onOpenAsk={(k) => {
-                          setSelectedSegKey(k)
-                          setOpenAskKey(k)
-                          setAskInput('')
-                        }}
+                        onOpenAsk={openAsk}
                         onCancelAsk={cancelAsk}
                         onAskInputChange={setAskInput}
-                        onSubmitAsk={(e, s, k) => void handleSubmitAsk(e, s, k)}
+                        onSubmitAsk={openAskKey === item.segKey ? handleSubmitAsk : undefined}
                       />
                     )
                   })}

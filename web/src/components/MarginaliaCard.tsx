@@ -1,7 +1,8 @@
 import type { CSSProperties, FormEvent } from 'react'
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { renderMarkdownHtml } from '../lib/markdown'
 import type { CodeSegment } from '../types'
+import type { HighlightRange } from './reader/types'
 
 export interface QaItem {
   question: string
@@ -18,32 +19,31 @@ export interface HoveredKeyLine {
 
 interface MarginaliaCardProps {
   seg: CodeSegment
-  onAnalyzeSection: (force?: boolean) => void
+  onAnalyzeSection: (line: number, force?: boolean) => void
   canAnalyzeSection: boolean
   isAnalyzing: boolean
   segKey: string
   accentColor: string
   codeFolded: boolean
   isLinkedActive: boolean
-  highlightRange: { start: number; end: number } | null
+  highlightRange: HighlightRange | null
   hoveredKeyLine: HoveredKeyLine | null
-  qaItems: QaItem[]
-  isAskOpen: boolean
+  qaItems?: QaItem[]
   isAsking: boolean
   askInput: string
   registerCardEl: (segKey: string, el: HTMLDivElement | null) => void
   registerBadgeEl: (badgeKey: string, el: HTMLButtonElement | null) => void
   onHoverCard: (segKey: string | null) => void
   onHoverKeyLine: (info: HoveredKeyLine | null) => void
-  onJumpToStart: (startLine: number) => void
+  onJumpToStart: (key: string, line: number) => void
   onClickKeyLine: (start: number, end: number) => void
   onOpenAsk: (segKey: string) => void
   onAskInputChange: (val: string) => void
   onCancelAsk: () => void
-  onSubmitAsk: (e: FormEvent, seg: CodeSegment, segKey: string) => void
+  onSubmitAsk?: (e: FormEvent, seg: CodeSegment, segKey: string) => void
 }
 
-export function MarginaliaCard({
+export const MarginaliaCard = memo(function MarginaliaCard({
   seg,
   onAnalyzeSection,
   canAnalyzeSection,
@@ -54,8 +54,7 @@ export function MarginaliaCard({
   isLinkedActive,
   highlightRange,
   hoveredKeyLine,
-  qaItems,
-  isAskOpen,
+  qaItems = [],
   isAsking,
   askInput,
   registerCardEl,
@@ -71,6 +70,13 @@ export function MarginaliaCard({
 }: MarginaliaCardProps) {
   const [manualCollapsed, setManualCollapsed] = useState(false)
   const [showPitfalls, setShowPitfalls] = useState(false)
+
+  const isAskOpen = Boolean(onSubmitAsk)
+  const jumpToStart = () => onJumpToStart(segKey, seg.startLine)
+  const analyze = (force: boolean) => {
+    jumpToStart()
+    onAnalyzeSection(seg.startLine, force)
+  }
 
   const isTrivial = seg.importance === 'trivial'
   const isCore = seg.importance === 'core'
@@ -97,7 +103,7 @@ export function MarginaliaCard({
           type="button"
           className="rail-trivial-pill"
           title={seg.note || seg.title}
-          onClick={() => onJumpToStart(seg.startLine)}
+          onClick={jumpToStart}
         >
           <span className="dot" style={{ background: accentColor }} />
           <span className="rail-trivial-title">{seg.title}</span>
@@ -127,7 +133,7 @@ export function MarginaliaCard({
             type="button"
             className="note-title-btn"
             title={`点击跳转左侧 L${seg.startLine}`}
-            onClick={() => onJumpToStart(seg.startLine)}
+            onClick={jumpToStart}
           >
             <span className="dot" style={{ background: accentColor }} />
             <span className="note-title-text">{seg.title}</span>
@@ -143,7 +149,7 @@ export function MarginaliaCard({
               type="button"
               className="note-lines-btn"
               title={`定位到 L${seg.startLine}`}
-              onClick={() => onJumpToStart(seg.startLine)}
+              onClick={jumpToStart}
             >
               L{seg.startLine}–L{seg.endLine}
             </button>
@@ -154,7 +160,7 @@ export function MarginaliaCard({
                 disabled={!canAnalyzeSection || isAnalyzing}
                 title={isAnalyzing ? '正在重新精读此段...' : '重新精读此段（刷新本段缓存）'}
                 aria-label="重新精读此段"
-                onClick={() => onAnalyzeSection(true)}
+                onClick={() => analyze(true)}
               >
                 <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path
@@ -195,7 +201,7 @@ export function MarginaliaCard({
                   type="button"
                   className="section-read-btn"
                   disabled={!canAnalyzeSection}
-                  onClick={() => onAnalyzeSection(false)}
+                  onClick={() => analyze(false)}
                 >
                   精读此段
                 </button>
@@ -321,7 +327,7 @@ export function MarginaliaCard({
                 </div>
               )}
 
-              {isAskOpen && (
+              {onSubmitAsk && (
                 <form className="qa-form" onSubmit={(e) => onSubmitAsk(e, seg, segKey)}>
                   <input
                     type="text"
@@ -348,4 +354,4 @@ export function MarginaliaCard({
       </div>
     </div>
   )
-}
+})

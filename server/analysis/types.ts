@@ -1,5 +1,5 @@
-import type { AnalysisMode, AnalysisEvent, PromptConfig, Importance } from '../../shared/api.js'
-import type { FileCheckpoint, DependencyFile, DependencyResolution } from '../storage/cache.js'
+import type { AnalysisMode, AnalysisEvent, BatchDeltaEvent, PromptConfig, Importance } from '../../shared/api.js'
+import type { FileCheckpoint, CheckpointDelta, DependencyFile, DependencyResolution } from '../storage/cache.js'
 import type { SourceBlock, AstDefinition } from '../code/types.js'
 
 export interface AnalyzeOptions {
@@ -13,14 +13,16 @@ export interface AnalyzeOptions {
   targetStartLine?: number
   signal?: AbortSignal
   loadCheckpoint?: () => FileCheckpoint | null | Promise<FileCheckpoint | null>
-  onCheckpoint?: (value: FileCheckpoint) => void | Promise<void>
+  onIncompleteUsage?: (usage: FileCheckpoint['usage'], prompt: string) => void
+  onCheckpoint?: (value: FileCheckpoint, moreBatches?: boolean) => void | Promise<void>
+  onCheckpointDelta?: (value: CheckpointDelta) => void | Promise<void>
+  onBatchDelta?: (event: BatchDeltaEvent) => void
   onProgress?: (event: AnalysisEvent) => void
 }
 export interface ModelBlock {
   id: number
   title: string
   role: string
-  note?: string
   importance: Importance
   category: string
   why?: string

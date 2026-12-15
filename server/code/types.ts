@@ -1,4 +1,4 @@
-import type { EmbeddedLanguage, ParentGroup } from '../../shared/api.js'
+import type { EmbeddedLanguage, FileOutlineSymbol, ParentGroup, SymbolLink } from '../../shared/api.js'
 
 type SourceScope = Omit<ParentGroup, 'partIndex' | 'partCount'>
 export type LocalNote = 'import' | 'comment' | 'constant' | 'type' | 'reexport'
@@ -36,7 +36,6 @@ export interface AstDefinition {
   endLine: number
   owner: string | null
   functionStart: number | null
-  type: string
 }
 export interface AstReference {
   name: string
@@ -50,18 +49,18 @@ export interface AstReference {
 }
 interface AstImport { local: string; imported: string; spec: string; declaration: string }
 export interface AstContext {
+  symbolLinks?: SymbolLink[]
   definitions: AstDefinition[]
   references: AstReference[]
   exports?: { name: string; local: string; line: number; spec?: string }[]
   controlFlow: { line: number; depth: number }[]
 }
-export interface OutlineSymbol { name: string; line: number; kind: 'fn' | 'class' | 'type' }
 export interface AstAnalysis {
   embeddedLanguages?: EmbeddedLanguage[]
   hasAst: boolean
   hasErrors: boolean
   foldRanges: [number, number][]
-  outline: OutlineSymbol[]
+  outline: FileOutlineSymbol[]
   rawAtoms: RawAtom[] | null
   context?: AstContext
 }

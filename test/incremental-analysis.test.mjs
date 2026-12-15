@@ -6,7 +6,8 @@ import path from 'node:path'
 import test from 'node:test'
 import { runModelTask } from '../server/llm/model-tasks.ts'
 import { analyzeFileWithOllama } from '../server/analysis/file-pipeline.ts'
-import { buildQuickGuideContext, estimateTokens } from '../server/analysis/context.ts'
+import { buildQuickGuideContext } from '../server/analysis/context.ts'
+import { estimateTokens } from '../server/llm/budget.ts'
 import { buildFileSkeleton, chunkSourceIntoBlocks } from '../server/code/chunker.ts'
 
 const source = Array.from({ length: 14 }, (_, i) => `export function work${i}(x: number) {\n if (x < 0) return 0\n return x + ${i}\n}`).join('\n\n')

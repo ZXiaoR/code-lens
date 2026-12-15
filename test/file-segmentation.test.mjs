@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { analyzeSourceAstSync, warmAstForPath } from '../server/code/ast.ts'
+import { extractImports } from '../server/code/references/extract.ts'
 import { buildFileSkeleton, chunkSourceIntoBlocks, extractAtomicUnits, isAnnotationAlignedToAtoms } from '../server/code/chunker.ts'
 
 async function read(file, source) {
@@ -103,9 +104,12 @@ test('language adapters recover named declarations and outline positions across 
       const code = make(names)
       const { ast, blocks } = await read(file, code)
       assert.ok(ast.hasAst && !ast.hasErrors, file)
+      const outline = []
+      extractImports(file, code, outline)
       for (const name of names) {
         const line = code.split('\n').findIndex(s => s.includes(name)) + 1
         assert.ok(ast.outline.some(item => item.name === name && item.line === line && item.kind === 'fn'), file + ' ' + name)
+        assert.ok(outline.some(item => item.name === name && item.line === line && item.kind === 'fn'), 'repo: ' + file + ' ' + name)
         assert.ok(blocks.some(b => b.symbol === name && b.startLine <= line && b.endLine >= line), file + ' ' + name)
       }
       shape.push(blocks.map(b => [b.kind, b.startLine, b.endLine]))

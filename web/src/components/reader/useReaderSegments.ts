@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import type { CodeSegment, ParentGroupInfo } from '../../types'
+import type { CodeSegment, ParentGroup } from '../../types'
 import type { extractFileSymbols } from '../../lib/symbolJump'
 import type { VisibleCardItem } from './types'
 
@@ -12,43 +12,48 @@ export function useReaderSegments({ baseSegments, symbolIndex, lines, foldRanges
   const enrichedSegments = useMemo(() => {
     const rawSegs = baseSegments
     if (!rawSegs || rawSegs.length === 0) return []
-    const enriched: CodeSegment[] = rawSegs.map((s) => ({ ...s }))
-    if (symbolIndex) {
-      for (const sym of symbolIndex.outline) {
-        if (sym.kind !== 'fn' && sym.kind !== 'class') continue
-        const rawLine = lines[sym.line - 1] || ''
-        if (/^\s/.test(rawLine)) continue
-        const bodyEnd = foldRanges.get(sym.line)
-        if (!bodyEnd || bodyEnd <= sym.line) continue
+    if (!symbolIndex || !rawSegs.some((s) => !s.parentGroup)) return rawSegs
+    let enriched: CodeSegment[] | null = null
+    for (const sym of symbolIndex.outline) {
+      if (sym.kind !== 'fn' && sym.kind !== 'class') continue
+      const rawLine = lines[sym.line - 1] || ''
+      if (/^\s/.test(rawLine)) continue
+      const bodyEnd = foldRanges.get(sym.line)
+      if (!bodyEnd || bodyEnd <= sym.line) continue
 
-        const idxs: number[] = []
-        for (let i = 0; i < enriched.length; i++) {
-          const s = enriched[i]
-          if (s.parentGroup) continue
-          if (s.endLine >= sym.line && s.startLine <= bodyEnd) {
-            idxs.push(i)
+      const source = enriched ?? rawSegs
+      const idxs: number[] = []
+      // Segments cover the file in order. Only visit cards inside this fold.
+      let lo = 0, hi = source.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (source[mid].endLine < sym.line) lo = mid + 1
+        else hi = mid
+      }
+      for (let i = lo; i < source.length && source[i].startLine <= bodyEnd; i++) {
+        if (!source[i].parentGroup) idxs.push(i)
+      }
+      if (idxs.length >= 2) {
+        enriched ??= rawSegs.slice()
+        const gStart = enriched[idxs[0]].startLine
+        const gEnd = enriched[idxs[idxs.length - 1]].endLine
+        const gid = `auto-${sym.line}-${bodyEnd}`
+        const gKind: ParentGroup['kind'] = sym.kind === 'class' ? 'class' : 'function'
+        idxs.forEach((segIdx, partIdx) => {
+          const parentGroup: ParentGroup = {
+            id: gid,
+            symbol: sym.name,
+            kind: gKind,
+            startLine: gStart,
+            endLine: gEnd,
+            partIndex: partIdx + 1,
+            partCount: idxs.length,
           }
-        }
-        if (idxs.length >= 2) {
-          const gStart = enriched[idxs[0]].startLine
-          const gEnd = enriched[idxs[idxs.length - 1]].endLine
-          const gid = `auto-${sym.line}-${bodyEnd}`
-          const gKind: ParentGroupInfo['kind'] = sym.kind === 'class' ? 'class' : 'function'
-          idxs.forEach((segIdx, partIdx) => {
-            enriched[segIdx].parentGroup = {
-              id: gid,
-              symbol: sym.name,
-              kind: gKind,
-              startLine: gStart,
-              endLine: gEnd,
-              partIndex: partIdx + 1,
-              partCount: idxs.length,
-            }
-          })
-        }
+          enriched![segIdx] = { ...source[segIdx], parentGroup }
+        })
       }
     }
-    return enriched
+    return enriched ?? rawSegs
   }, [baseSegments, symbolIndex, lines, foldRanges])
 
   const visibleCards = useMemo<VisibleCardItem[]>(() => {

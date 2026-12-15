@@ -20,18 +20,15 @@
 .empty-state p { font-size: 0.9rem; line-height: 1.65; }
 
 .file-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
-}
-
-.file-card.is-split-card {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
 }
 
 .file-top-fixed {
@@ -40,12 +37,6 @@
   z-index: 20;
   background: #fafafa;
   border-radius: 12px 12px 0 0;
-}
-
-.md-body.is-scrollable-md {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
 }
 
 .file-head {
@@ -613,24 +604,17 @@
   stroke-linejoin: round;
 }
 .guide-svg.is-card .guide-bracket,
-.guide-svg.is-card .guide-connector {
-  stroke: var(--conn-color, var(--brand));
-  stroke-width: 1.6;
-  opacity: 0.88;
-}
-.guide-svg.is-card .guide-dot {
-  fill: var(--conn-color, var(--brand));
-  opacity: 0.95;
-}
+.guide-svg.is-card .guide-connector,
 .guide-svg.is-preview .guide-bracket,
 .guide-svg.is-preview .guide-connector {
   stroke: var(--conn-color, var(--brand));
   stroke-width: 1.6;
-  opacity: 0.85;
+  opacity: 0.88;
 }
+.guide-svg.is-card .guide-dot,
 .guide-svg.is-preview .guide-dot {
   fill: var(--conn-color, var(--brand));
-  opacity: 0.92;
+  opacity: 0.95;
 }
 .guide-svg.is-pinned .guide-bracket,
 .guide-svg.is-pinned .guide-connector {
@@ -1009,10 +993,6 @@
   border-radius: 50%;
   background: var(--brand);
   animation: cl-pulse 1.2s ease-in-out infinite;
-}
-@keyframes cl-pulse {
-  0%, 100% { opacity: 0.28; transform: scale(0.85); }
-  50% { opacity: 1; transform: scale(1.1); }
 }
 
 .note-points {
